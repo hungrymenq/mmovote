@@ -161,6 +161,13 @@ def update_account_after_vote(account_id: int, success: bool, error: str = ""):
     conn.commit()
 
 
+def reset_all_account_statuses():
+    """Reset status of all accounts to 'active'"""
+    conn = get_db()
+    conn.execute("UPDATE accounts SET status='active'")
+    conn.commit()
+
+
 def delete_account(account_id: int):
     conn = get_db()
     conn.execute("DELETE FROM votes WHERE account_id=?", (account_id,))

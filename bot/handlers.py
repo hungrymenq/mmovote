@@ -207,6 +207,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "update_bot": update_bot_from_github,
         "delete_failed_proxies": handle_delete_failed_proxies,
         "delete_all_proxies": handle_delete_all_proxies,
+        "reset_accounts_status": handle_reset_accounts_status,
     }
 
     handler = handlers.get(data)
@@ -736,6 +737,7 @@ async def show_admin_accounts(client: Client, callback: CallbackQuery):
         [InlineKeyboardButton("➕ Добавить", callback_data="add_account"),
          InlineKeyboardButton("🗑 Удалить", callback_data="delete_account")],
         [InlineKeyboardButton("✏️ Редактировать", callback_data="edit_account")],
+        [InlineKeyboardButton("🔄 Сбросить ошибки статусов", callback_data="reset_accounts_status")],
         [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
     ])
 
@@ -924,6 +926,14 @@ async def handle_delete_all_proxies(client: Client, callback: CallbackQuery):
     delete_all_proxies()
     await callback.answer("🗑 Все прокси удалены из базы", show_alert=True)
     await show_admin_proxies(client, callback)
+
+
+async def handle_reset_accounts_status(client: Client, callback: CallbackQuery):
+    """Reset status of all accounts back to active"""
+    from db.models import reset_all_account_statuses
+    reset_all_account_statuses()
+    await callback.answer("🔄 Все статусы сброшены на Активный", show_alert=True)
+    await show_admin_accounts(client, callback)
 
 
 # ─── DELETE ACCOUNT ───
