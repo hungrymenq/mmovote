@@ -111,14 +111,8 @@ async def verify_votes():
         add_log(0, "verify_complete", f"Confirmed {len(votes)} votes")
 
 
-def main():
-    """Start the bot"""
-    logger.info("=" * 50)
-    logger.info("MMOVote Bot Starting...")
-    logger.info(f"Server ID: {config.SERVER_ID}")
-    logger.info(f"Database: {config.DATABASE}")
-    logger.info("=" * 50)
-    
+async def start_bot_async():
+    """Start the bot asynchronously and check for updates"""
     # Initialize database
     init_db()
     logger.info("✅ Database initialized")
@@ -143,9 +137,57 @@ def main():
     scheduler.start()
     logger.info("✅ Scheduler started (daily 01:00 MSK)")
     
-    # Start bot
+    # Start bot client
+    logger.info("🤖 Bot starting...")
+    await app.start()
     logger.info("🤖 Bot started! Waiting for commands...")
-    app.run()
+
+    # Post-restart notice handler
+    try:
+        import json
+        if os.path.exists("restart_info.json"):
+            with open("restart_info.json", "r") as f:
+                rdata = json.load(f)
+            
+            chat_id = rdata.get("chat_id")
+            message_id = rdata.get("message_id")
+            if chat_id and message_id:
+                from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                from pyrogram.enums import ParseMode
+                keyboard = InlineKeyboardMarkup([[
+                    InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")
+                ]])
+                await app.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=message_id,
+                    text="✅ **Бот успешно запущен после обновления!**",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            # Clean up
+            os.remove("restart_info.json")
+    except Exception as e:
+        logger.error(f"Error sending post-restart update: {e}")
+
+    # Keep the async app running
+    try:
+        while True:
+            await asyncio.sleep(86400)
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    finally:
+        await app.stop()
+
+
+def main():
+    """Start the bot loop"""
+    logger.info("=" * 50)
+    logger.info("MMOVote Bot Starting...")
+    logger.info(f"Server ID: {config.SERVER_ID}")
+    logger.info(f"Database: {config.DATABASE}")
+    logger.info("=" * 50)
+    
+    asyncio.run(start_bot_async())
 
 
 if __name__ == "__main__":

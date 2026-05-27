@@ -1386,6 +1386,18 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
                 )
                 await callback.message.edit_text(text, parse_mode=ParseMode.MARKDOWN)
                 
+                # Save restart information so the bot can edit the message on startup
+                import json
+                try:
+                    restart_info_path = os.path.join(project_root, "restart_info.json")
+                    with open(restart_info_path, "w") as rf:
+                        json.dump({
+                            "chat_id": callback.message.chat.id,
+                            "message_id": callback.message.id
+                        }, rf)
+                except Exception as rex:
+                    logger.error(f"Failed to write restart_info: {rex}")
+
                 # Make restart script executable
                 restart_script = os.path.join(project_root, "restart.sh")
                 subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)

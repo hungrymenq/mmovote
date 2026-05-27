@@ -48,22 +48,43 @@ class VoteEngine:
         if config.CHROMIUM_PATH:
             options.append(f"--binary={config.CHROMIUM_PATH}")
 
-        driver = Driver(
-            browser="chrome",
-            uc=True,  # Undetected Chrome mode
-            headless=config.HEADLESS,  # Must be visible for QapTcha + Turnstile
-            incognito=False,
-            agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                  "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-            locale_code="ru",
-            # Disable automation flags
-            disable_csp=True,
-            enable_sync=False,
-            use_auto_ext=False,
-            no_sandbox=True,
-            disable_gpu=True,
-            **({} if not proxy else {"proxy": proxy}),
-        )
+        try:
+            logger.info("Attempting to launch browser with uc=True...")
+            driver = Driver(
+                browser="chrome",
+                uc=True,  # Undetected Chrome mode
+                headless=config.HEADLESS,  # Must be visible for QapTcha + Turnstile
+                incognito=False,
+                agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                locale_code="ru",
+                # Disable automation flags
+                disable_csp=True,
+                enable_sync=False,
+                use_auto_ext=False,
+                no_sandbox=True,
+                disable_gpu=True,
+                **({} if not proxy else {"proxy": proxy}),
+            )
+        except Exception as e:
+            logger.warning(f"Failed to launch with uc=True: {e}. Falling back to uc=False (standard mode)...")
+            driver = Driver(
+                browser="chrome",
+                uc=False,  # Fall back to standard Selenium
+                headless=config.HEADLESS,
+                incognito=False,
+                agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                locale_code="ru",
+                # Disable automation flags
+                disable_csp=True,
+                enable_sync=False,
+                use_auto_ext=False,
+                no_sandbox=True,
+                disable_gpu=True,
+                **({} if not proxy else {"proxy": proxy}),
+            )
+
         driver.set_window_size(1280, 720)
         return driver
 
