@@ -49,7 +49,7 @@ class VoteEngine:
             options.append(f"--binary={config.CHROMIUM_PATH}")
 
         try:
-            logger.info("Attempting to launch browser with uc=True...")
+            logger.info("Attempting to launch browser with SeleniumBase uc=True...")
             driver = Driver(
                 browser="chrome",
                 uc=True,  # Undetected Chrome mode
@@ -67,23 +67,43 @@ class VoteEngine:
                 **({} if not proxy else {"proxy": proxy}),
             )
         except Exception as e:
-            logger.warning(f"Failed to launch with uc=True: {e}. Falling back to uc=False (standard mode)...")
-            driver = Driver(
-                browser="chrome",
-                uc=False,  # Fall back to standard Selenium
-                headless=config.HEADLESS,
-                incognito=False,
-                agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                locale_code="ru",
-                # Disable automation flags
-                disable_csp=True,
-                enable_sync=False,
-                use_auto_ext=False,
-                no_sandbox=True,
-                disable_gpu=True,
-                **({} if not proxy else {"proxy": proxy}),
-            )
+            logger.warning(f"Failed to launch with SeleniumBase uc=True: {e}. Trying SeleniumBase uc=False...")
+            try:
+                driver = Driver(
+                    browser="chrome",
+                    uc=False,  # Fall back to standard SeleniumBase
+                    headless=config.HEADLESS,
+                    incognito=False,
+                    agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                    locale_code="ru",
+                    # Disable automation flags
+                    disable_csp=True,
+                    enable_sync=False,
+                    use_auto_ext=False,
+                    no_sandbox=True,
+                    disable_gpu=True,
+                    **({} if not proxy else {"proxy": proxy}),
+                )
+            except Exception as e2:
+                logger.warning(f"Failed to launch with SeleniumBase uc=False: {e2}. Falling back to standard selenium.webdriver.Chrome...")
+                from selenium import webdriver
+                from selenium.webdriver.chrome.options import Options
+
+                chrome_options = Options()
+                if config.HEADLESS:
+                    chrome_options.add_argument("--headless")
+                chrome_options.add_argument("--no-sandbox")
+                chrome_options.add_argument("--disable-gpu")
+                chrome_options.add_argument("--disable-dev-shm-usage")
+                chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+                
+                if proxy:
+                    chrome_options.add_argument(f"--proxy-server={proxy}")
+                if config.CHROMIUM_PATH:
+                    chrome_options.binary_location = config.CHROMIUM_PATH
+
+                driver = webdriver.Chrome(options=chrome_options)
 
         driver.set_window_size(1280, 720)
         return driver
