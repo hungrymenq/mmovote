@@ -817,21 +817,11 @@ async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
 
 
 async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
-    """Test all untested/failed proxies concurrently"""
-    await callback.message.edit_text(
-        "🔄 **Проверка прокси...**\n"
-        "Запущена многопоточная проверка. Это займет несколько секунд...",
-        parse_mode=ParseMode.MARKDOWN
-    )
-    await callback.answer()
-
-    import concurrent.futures
-    from utils.proxy import check_proxy_http_bin
-    
+    """Test all untested/failed proxies concurrently with live progress updates"""
     proxies = get_proxies("untested") + get_proxies("failed")
     if not proxies:
         await callback.message.edit_text(
-            "🔌 **Нет прокси для проверки.**",
+            "🔌 **Нет прокси для проверки.**\nВсе прокси уже проверены и работают.",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
             ]]),
@@ -839,8 +829,19 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
         )
         return
 
+    await callback.message.edit_text(
+        "🔄 **Подготовка к многопоточной проверке...**",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    import concurrent.futures
+    from utils.proxy import check_proxy_http_bin
+
+    total = len(proxies)
     tested = 0
     working = 0
+    failed = 0
 
     def check_and_update(p):
         # Limit timeout to 5s to keep it snappy
@@ -849,21 +850,52 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
         return is_ok
 
     loop = asyncio.get_running_loop()
+    last_update = time.time()
+
     # Use max 15 threads to run checks concurrently
     with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
-        futures = [
+        tasks = [
             loop.run_in_executor(executor, check_and_update, p)
             for p in proxies
         ]
-        results = await asyncio.gather(*futures)
-        tested = len(results)
-        working = sum(1 for r in results if r)
+        
+        # Process as they complete to show live progress
+        for future in asyncio.as_completed(tasks):
+            is_ok = await future
+            tested += 1
+            if is_ok:
+                working += 1
+            else:
+                failed += 1
 
+            # Update every 2 seconds or on the very last item to prevent Telegram rate limit (FloodWait)
+            now = time.time()
+            if now - last_update >= 2.0 or tested == total:
+                last_update = now
+                percent = int((tested / total) * 100)
+                bar_length = 10
+                filled_length = int(bar_length * tested // total)
+                bar = "█" * filled_length + "░" * (bar_length - filled_length)
+
+                try:
+                    await callback.message.edit_text(
+                        f"🔄 **Проверка прокси в реальном времени...**\n\n"
+                        f"📊 **Прогресс:** `[{bar}] {percent}%`\n"
+                        f"├ Проверено: `{tested} / {total}`\n"
+                        f"├ ✅ Рабочие: `{working}`\n"
+                        f"└ ❌ Нерабочие: `{failed}`\n\n"
+                        f"⚡ *Проверка идет в 15 потоков одновременно.*",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except Exception:
+                    pass
+
+    # Final result message with buttons
     await callback.message.edit_text(
-        f"🔄 **Проверка завершена!**\n\n"
-        f"Проверено: `{tested}`\n"
-        f"✅ Работает: `{working}`\n"
-        f"❌ Не работает: `{tested - working}`",
+        f"🔄 **Проверка прокси завершена!**\n\n"
+        f"📋 Всего проверено: `{total}`\n"
+        f"✅ Успешно работают: `{working}`\n"
+        f"❌ Не ответили: `{failed}`",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
         ], [
