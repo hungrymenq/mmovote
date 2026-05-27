@@ -11,8 +11,5 @@ if [ -d "venv" ]; then
     source venv/bin/activate
 fi
 
-echo "[restart] Installing dependencies..."
-pip install -r requirements.txt -q 2>/dev/null
-
 echo "[restart] Starting bot..."
 exec python main.py
