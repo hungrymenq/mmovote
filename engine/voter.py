@@ -227,7 +227,7 @@ class VoteEngine:
                             self.driver.switch_to.frame(inner_iframes[0])
                             self._random_delay(0.3, 0.7)
                             # Click the checkbox
-                            checkbox = WebDriverWait(self.driver, 5).until(
+                            checkbox = WebDriverWait(self.driver, 15).until(
                                 EC.element_to_be_clickable(
                                     (By.CSS_SELECTOR, 
                                      "[aria-label*='challenge'], "
@@ -253,7 +253,7 @@ class VoteEngine:
                 try:
                     self.driver.switch_to.frame(iframe)
                     self._random_delay(0.5, 1)
-                    checkbox = WebDriverWait(self.driver, 5).until(
+                    checkbox = WebDriverWait(self.driver, 15).until(
                         EC.element_to_be_clickable(
                             (By.CSS_SELECTOR, 
                              "[aria-label*='challenge'], "
