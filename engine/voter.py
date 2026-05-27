@@ -102,6 +102,11 @@ class VoteEngine:
                 chrome_options.add_argument("--disable-dev-shm-usage")
                 chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
                 
+                # Stealth arguments to bypass Cloudflare Turnstile detection in standard Selenium
+                chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+                chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+                chrome_options.add_experimental_option('useAutomationExtension', False)
+                
                 if proxy:
                     chrome_options.add_argument(f"--proxy-server={proxy}")
 
@@ -119,6 +124,14 @@ class VoteEngine:
                     service = Service()
 
                 driver = webdriver.Chrome(service=service, options=chrome_options)
+                
+                # Execute CDP command to disable navigator.webdriver property
+                try:
+                    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+                    })
+                except Exception as cdpe:
+                    logger.warning(f"Failed to execute stealth CDP command: {cdpe}")
 
         driver.set_window_size(1280, 720)
         self.driver = driver
