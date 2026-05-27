@@ -356,10 +356,10 @@ def add_log(account_id: int, action: str, message: str = ""):
     conn.commit()
 
 
-def get_recent_logs(limit: int = 20) -> list[dict]:
+def get_recent_logs(limit: int = 30) -> list[dict]:
     conn = get_db()
     rows = conn.execute(
-        "SELECT * FROM vote_log ORDER BY created_at DESC LIMIT ?", (limit,)
+        "SELECT * FROM vote_log ORDER BY id DESC LIMIT ?", (limit,)
     ).fetchall()
     return [dict(r) for r in rows]
 

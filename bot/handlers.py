@@ -112,10 +112,16 @@ async def cmd_start(client: Client, message: Message):
         await message.reply(
             "🤖 **MMOVote Bot**\n\n"
             "👋 Добро пожаловать! Этот бот автоматизирует ежедневное голосование на **all.mmotop.ru**.\n\n"
-            "🔗 Привяжите свои игровые аккаунты, и бот будет голосовать за вас автоматически каждый день.\n\n"
-            "⚙️ Чтобы начать, перейдите в личный кабинет.",
+            "💬 **Хотите получать халявные голоса каждый день на автомате?**\n"
+            "1. Зарегистрируйте новый чистый аккаунт на [MMOTOP](https://all.mmotop.ru).\n"
+            "   *(Для безопасности делайте случайный пароль, чтобы не светить свой основной)*\n"
+            "2. Перейдите в **Личный кабинет** бота и добавьте этот аккаунт в формате:\n"
+            "   `почта:пароль:ЛОГИН_ИЗ_ИГРЫ` (где почта и пароль — от MMOTOP, а логин — ваш ник персонажа в игре для начисления голосов).\n"
+            "3. Бот сам будет заходить и голосовать за вашего персонажа каждый день!\n\n"
+            "⚙️ Перейдите в личный кабинет для настройки:",
             reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN
+            parse_mode=ParseMode.MARKDOWN,
+            disable_web_page_preview=True
         )
 
 
@@ -232,9 +238,13 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
             "У вас пока нет привязанных аккаунтов.\n\n"
             "**Как добавить:**\n"
             "Отправьте мне сообщение в формате:\n"
-            "`email:пароль:никнейм`\n\n"
+            "`почта_mmotop:пароль_mmotop:ЛОГИН_ИЗ_ИГРЫ`\n\n"
+            "**Где:**\n"
+            "• `почта_mmotop` — почта от вашего аккаунта MMOTOP\n"
+            "• `пароль_mmotop` — пароль от вашего аккаунта MMOTOP\n"
+            "• `ЛОГИН_ИЗ_ИГРЫ` — имя вашего персонажа (игровой ник), за которого бот будет голосовать\n\n"
             "Пример:\n"
-            "`player1@mail.ru:mypass:PlayerOne`"
+            "`saneagordon@gmail.com:mypass123:hungryy`"
         )
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔄 Проверить статус", callback_data="check_vote")],
@@ -254,11 +264,13 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
     for acc in accounts:
         last_vote = acc["last_vote"][:16] if acc["last_vote"] else "никогда"
         status_emoji = "🟢" if acc["status"] == "active" else "🔴"
+        proxy_info = f"`{acc.get('proxy')[:30]}...`" if acc.get('proxy') else "🆓 бесплатные из базы"
         text += (
             f"🔹 **{acc['nickname'] or 'Без ника'}**\n"
             f"   ├ 📧 Email: `{acc['email']}`\n"
             f"   ├ 📊 Всего голосов: `{acc['votes_total']}`\n"
             f"   ├ 📅 Последний голос: `{last_vote}`\n"
+            f"   ├ 🌐 Прокси: {proxy_info}\n"
             f"   └ 🚦 Статус: `{acc['status']}` {status_emoji}\n\n"
         )
 
@@ -553,10 +565,14 @@ async def prompt_edit_my_account(client: Client, callback: CallbackQuery):
     text += (
         "\n**Формат:** `НОМЕР_АККА:ЧТО:ЗНАЧЕНИЕ`\n\n"
         "**Где ЧТО:**\n"
-        "• `1` — пароль\n"
-        "• `2` — ник\n"
+        "• `1` — пароль от MMOTOP\n"
+        "• `2` — ник персонажа в игре\n"
         "• `3` — всё (пароль:ник)\n"
-        "\n**Пример:** `1:2:SuperPlayer` — сменит ник у 1-го аккаунта"
+        "• `4` — личный прокси\n\n"
+        "**Примеры:**\n"
+        "• `1:2:SuperPlayer` — сменит ник у 1-го аккаунта\n"
+        "• `1:4:socks5://user:pass@1.2.3.4:1080` — привяжет личный прокси\n"
+        "• `1:4:delete` — сбросит прокси (будет использовать бесплатные прокси бота)"
     )
 
     await callback.message.edit_text(
@@ -663,11 +679,40 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
                 updates.append("nickname=?")
                 values.append(parts[3].strip())
                 changed.append("ник")
+    elif field in ("4", "прокси", "proxy"):
+        if new_value.strip().lower() in ("delete", "none", "clear", "сброс", "удалить"):
+            updates.append("proxy=?")
+            values.append(None)
+            changed.append("прокси сброшен (используются бесплатные)")
+        else:
+            from utils.proxy import parse_proxy
+            parsed = parse_proxy(new_value)
+            if not parsed:
+                await message.reply(
+                    "❌ **Неверный формат прокси.**\n"
+                    "Примеры правильных форматов:\n"
+                    "• `http://user:pass@ip:port`\n"
+                    "• `socks5://user:pass@ip:port`\n"
+                    "• `ip:port`\n\n"
+                    "Если хотите сбросить и использовать бесплатные, введите: `delete`",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+                    ]]),
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                return
+            updates.append("proxy=?")
+            values.append(parsed["str"])
+            changed.append(f"привязан личный прокси `{parsed['str'][:30]}...`")
     else:
         await message.reply(
             f"❌ **Неизвестное поле:** `{field}`\n"
-            "Доступно: `1` — пароль, `2` — ник, `3` — всё\n"
-            "Пример: `1:2:SuperPlayer`",
+            "Доступно:\n"
+            "• `1` — пароль от MMOTOP\n"
+            "• `2` — ник персонажа\n"
+            "• `3` — всё\n"
+            "• `4` — личный прокси\n\n"
+            "Пример: `1:2:SuperPlayer` или `1:4:delete`",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
             ]]),
@@ -1325,7 +1370,7 @@ async def show_logs(client: Client, callback: CallbackQuery):
     logs = get_recent_logs(30)
     text = "📝 **Логи**\n\n"
     if logs:
-        for log in logs[:20]:
+        for log in logs:
             t = (log["created_at"] or "")[:19]
             text += f"`{t}` [{log['action']}] {log['message'][:100]}\n"
     else:
@@ -1340,11 +1385,11 @@ async def show_logs(client: Client, callback: CallbackQuery):
 async def prompt_add_account(client: Client, callback: CallbackQuery):
     await callback.message.edit_text(
         "📝 **Добавление аккаунтов**\n\n"
-        "Формат: `email:пароль:никнейм`\n"
+        "Формат: `почта_mmotop:пароль_mmotop:ЛОГИН_ИЗ_ИГРЫ`\n"
         "Каждый аккаунт с новой строки:\n\n"
         "`player1@mail.ru:pass123:Nick1`\n"
         "`player2@mail.ru:pass456:Nick2`\n\n"
-        "Или просто `email:пароль` (без ника).",
+        "Почта и пароль должны быть от аккаунта MMOTOP, а ник — именем персонажа в игре.",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("◀ Отмена", callback_data="admin_panel")
         ]]),
@@ -1462,10 +1507,10 @@ async def show_help(client: Client, callback: CallbackQuery):
     text = (
         "❓ **Помощь**\n\n"
         "**Для пользователей:**\n"
-        "1. Отправь боту `email:пароль:ник` чтобы добавить аккаунт\n"
-        "2. Бот будет голосовать за тебя каждый день в 01:00 МСК\n"
-        "3. Заходи в 👤 Личный кабинет чтобы проверить статус\n"
-        "4. Если проблема — нажми ⚠️ Отправить алерт\n\n"
+        "1. Отправь боту `почта_mmotop:пароль_mmotop:ЛОГИН_ИЗ_ИГРЫ` чтобы добавить аккаунт\n"
+        "2. Бот будет голосовать за тебя каждый день автоматически\n"
+        "3. Заходи в 👤 Личный кабинет чтобы проверить статус или настроить личный прокси\n"
+        "4. Если возникла проблема — нажми ⚠️ Отправить алерт\n\n"
         "**Команды:**\n"
         "`/start` — Главное меню\n"
         "`/admin` — Админ-панель (только для админов)"
@@ -1501,9 +1546,14 @@ async def handle_text_message(client: Client, message: Message):
     # Check if user is editing their own accounts
     edit_status = get_setting(f"edit_user_{user_id}", "")
     if edit_status == "1":
-        set_setting(f"edit_user_{user_id}", "")
-        await handle_user_edit_account(client, message, user_id, text)
-        return
+        # If it looks like adding a new account (contains @ and :), bypass edit and clear state
+        if "@" in text and ":" in text and not text.split(":")[0].strip().isdigit():
+            set_setting(f"edit_user_{user_id}", "")
+            # Fall through to account addition
+        else:
+            set_setting(f"edit_user_{user_id}", "")
+            await handle_user_edit_account(client, message, user_id, text)
+            return
 
     # Check if admin is deleting an account
     if await is_admin_user(user_id):
