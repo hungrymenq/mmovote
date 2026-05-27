@@ -154,17 +154,21 @@ def update_account_after_vote(account_id: int, success: bool, error: str = ""):
     else:
         conn.execute("""
             UPDATE accounts 
-            SET last_vote=?, status=? WHERE id=?
-        """, (now, 'error' if error else 'active', account_id))
+            SET status=? WHERE id=?
+        """, ('error' if error else 'active', account_id))
         if error:
             add_log(account_id, "vote_error", error[:200])
     conn.commit()
 
 
 def reset_all_account_statuses():
-    """Reset status of all accounts to 'active'"""
+    """Reset status of error accounts to 'active' and clear last_vote so they can retry"""
     conn = get_db()
-    conn.execute("UPDATE accounts SET status='active'")
+    conn.execute("""
+        UPDATE accounts 
+        SET status='active', last_vote=NULL 
+        WHERE status='error'
+    """)
     conn.commit()
 
 
