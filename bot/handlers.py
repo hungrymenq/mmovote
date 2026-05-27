@@ -25,6 +25,7 @@ from db.models import (
     get_all_accounts, get_active_accounts, add_account,
     delete_account, get_today_stats, get_weekly_report,
     add_proxy as db_add_proxy, get_proxies,
+    delete_failed_proxies, delete_all_proxies,
     get_recent_logs,
     set_setting, get_setting, add_log,
     get_account, update_account_after_vote, add_vote,
@@ -197,6 +198,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "edit_account": prompt_edit_account,
         "assign_proxy": prompt_assign_proxy,
         "update_bot": update_bot_from_github,
+        "delete_failed_proxies": handle_delete_failed_proxies,
+        "delete_all_proxies": handle_delete_all_proxies,
     }
 
     handler = handlers.get(data)
@@ -736,32 +739,36 @@ async def show_admin_accounts(client: Client, callback: CallbackQuery):
 
 async def show_admin_proxies(client: Client, callback: CallbackQuery):
     proxies = get_proxies()
-    text = "🔌 **Прокси**\n\n"
+    text = "🔌 **Управление прокси MMOVote**\n\n"
 
     if proxies:
         working = [p for p in proxies if p["status"] == "working"]
         failed = [p for p in proxies if p["status"] == "failed"]
         untested = [p for p in proxies if p["status"] == "untested"]
 
-        text += f"Всего: `{len(proxies)}`\n"
-        text += f"✅ Работает: `{len(working)}`\n"
-        text += f"❌ Не работает: `{len(failed)}`\n"
-        text += f"❓ Не проверено: `{len(untested)}`\n\n"
+        text += f"📈 **Статистика прокси:**\n"
+        text += f"├ Всего: `{len(proxies)}`\n"
+        text += f"├ ✅ Работает: `{len(working)}`\n"
+        text += f"├ ❌ Не работает: `{len(failed)}`\n"
+        text += f"└ ❓ Не проверено: `{len(untested)}`\n\n"
     else:
-        text += "Нет прокси.\n"
+        text += "❌ В базе данных пока нет прокси.\n\n"
 
     text += (
-        "**Форматы (каждый с новой строки):**\n"
-        "`http://user:pass@host:port`\n"
-        "`socks5://user:pass@host:port`\n"
-        "`host:port`"
+        "📋 **Форматы добавления (каждый с новой строки):**\n"
+        "• `http://user:pass@host:port`\n"
+        "• `socks5://user:pass@host:port`\n"
+        "• `host:port` (без схемы)\n\n"
+        "Вы можете привязать прокси к конкретному аккаунту в разделе «📋 Аккаунты»."
     )
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy"),
          InlineKeyboardButton("🌍 Спарсить бесплатные", callback_data="scrape_proxies")],
         [InlineKeyboardButton("🔄 Проверить все", callback_data="check_all_proxies")],
-        [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
+        [InlineKeyboardButton("🗑 Удалить нерабочие", callback_data="delete_failed_proxies"),
+         InlineKeyboardButton("🗑 Удалить все", callback_data="delete_all_proxies")],
+        [InlineKeyboardButton("◀ Назад в меню", callback_data="admin_panel")],
     ])
 
     await callback.message.edit_text(text[:4000], reply_markup=keyboard,
@@ -810,25 +817,47 @@ async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
 
 
 async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
-    """Test all untested proxies"""
+    """Test all untested/failed proxies concurrently"""
     await callback.message.edit_text(
         "🔄 **Проверка прокси...**\n"
-        "Это может занять некоторое время...",
+        "Запущена многопоточная проверка. Это займет несколько секунд...",
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer()
 
+    import concurrent.futures
     from utils.proxy import check_proxy_http_bin
+    
     proxies = get_proxies("untested") + get_proxies("failed")
+    if not proxies:
+        await callback.message.edit_text(
+            "🔌 **Нет прокси для проверки.**",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
     tested = 0
     working = 0
 
-    for p in proxies[:30]:
-        is_ok, ms, ip, _proto = check_proxy_http_bin(p["proxy"])
+    def check_and_update(p):
+        # Limit timeout to 5s to keep it snappy
+        is_ok, ms, ip, _proto = check_proxy_http_bin(p["proxy"], timeout=5)
         update_proxy_status(p["id"], "working" if is_ok else "failed", ms)
-        tested += 1
-        if is_ok:
-            working += 1
+        return is_ok
+
+    loop = asyncio.get_running_loop()
+    # Use max 15 threads to run checks concurrently
+    with concurrent.futures.ThreadPoolExecutor(max_workers=15) as executor:
+        futures = [
+            loop.run_in_executor(executor, check_and_update, p)
+            for p in proxies
+        ]
+        results = await asyncio.gather(*futures)
+        tested = len(results)
+        working = sum(1 for r in results if r)
 
     await callback.message.edit_text(
         f"🔄 **Проверка завершена!**\n\n"
@@ -842,6 +871,20 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
         ]]),
         parse_mode=ParseMode.MARKDOWN
     )
+
+
+async def handle_delete_failed_proxies(client: Client, callback: CallbackQuery):
+    """Delete all proxies with 'failed' status"""
+    delete_failed_proxies()
+    await callback.answer("🗑 Все нерабочие прокси удалены", show_alert=True)
+    await show_admin_proxies(client, callback)
+
+
+async def handle_delete_all_proxies(client: Client, callback: CallbackQuery):
+    """Delete all proxies from database"""
+    delete_all_proxies()
+    await callback.answer("🗑 Все прокси удалены из базы", show_alert=True)
+    await show_admin_proxies(client, callback)
 
 
 # ─── DELETE ACCOUNT ───

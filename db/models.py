@@ -16,7 +16,7 @@ _local = threading.local()
 def get_db() -> sqlite3.Connection:
     """Thread-safe database connection"""
     if not hasattr(_local, "conn") or _local.conn is None:
-        _local.conn = sqlite3.connect(config.DATABASE)
+        _local.conn = sqlite3.connect(config.DATABASE, timeout=30.0)
         _local.conn.row_factory = sqlite3.Row
         _local.conn.execute("PRAGMA journal_mode=WAL")
         _local.conn.execute("PRAGMA foreign_keys=ON")
@@ -296,6 +296,18 @@ def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
 def delete_proxy(proxy_id: int):
     conn = get_db()
     conn.execute("DELETE FROM proxies WHERE id=?", (proxy_id,))
+    conn.commit()
+
+
+def delete_failed_proxies():
+    conn = get_db()
+    conn.execute("DELETE FROM proxies WHERE status='failed'")
+    conn.commit()
+
+
+def delete_all_proxies():
+    conn = get_db()
+    conn.execute("DELETE FROM proxies")
     conn.commit()
 
 
