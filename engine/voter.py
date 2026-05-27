@@ -295,6 +295,10 @@ class VoteEngine:
             self._random_delay(0.5, 1)
             pass_field.send_keys(password)
 
+            # Solve Turnstile if present on login page
+            self._random_delay(1, 2)
+            self._solve_turnstile()
+
             # Click login button (sign_in)
             self._random_delay(0.5, 1.5)
             login_btn = self.driver.find_element(By.CSS_SELECTOR, "input[name='sign_in']")
