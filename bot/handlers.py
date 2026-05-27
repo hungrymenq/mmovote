@@ -160,6 +160,13 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     data = callback.data
     user_id = callback.from_user.id
 
+    # Clear pending text input states upon navigation
+    set_setting("delete_account_pending", "")
+    set_setting("edit_account_pending", "")
+    set_setting("assign_proxy_pending", "")
+    set_setting(f"edit_user_{user_id}", "")
+    set_setting(f"alert_{user_id}", "")
+
     # Public callbacks (any user)
     if data in ("user_cabinet", "alert_account", "check_vote", "request_screenshot",
                 "back_main", "help", "edit_my_account"):
