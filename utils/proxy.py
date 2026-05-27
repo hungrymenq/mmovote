@@ -88,20 +88,21 @@ def check_proxy(proxy_str: str, timeout: int = 10) -> tuple:
     base_user = parsed['user']
     base_pass = parsed['pass_']
 
+    # Use only 2 fast endpoints
     test_urls = [
-        "https://httpbin.org/ip",
         "https://api.ipify.org",
-        "https://ipinfo.io/ip",
-        "https://icanhazip.com",
+        "https://httpbin.org/ip",
     ]
 
-    # Build ordered list of protocols to try: stored first, then fallbacks
-    protocols_to_try = ['http', 'socks5', 'socks4']
-    stored_proto = parsed['type']
-    # Move stored_proto to front
-    if stored_proto in protocols_to_try:
-        protocols_to_try.remove(stored_proto)
-    protocols_to_try.insert(0, stored_proto)
+    # Only attempt fallback protocols if protocol prefix was not explicitly provided
+    if proxy_str.startswith(('http://', 'https://', 'socks4://', 'socks5://')):
+        protocols_to_try = [parsed['type']]
+    else:
+        protocols_to_try = ['http', 'socks5', 'socks4']
+        stored_proto = parsed['type']
+        if stored_proto in protocols_to_try:
+            protocols_to_try.remove(stored_proto)
+        protocols_to_try.insert(0, stored_proto)
 
     for proto in protocols_to_try:
         if base_user:
@@ -154,53 +155,76 @@ def get_working_proxy_for_vote() -> Optional[str]:
     if proxy:
         return proxy
 
-    # Try checking untested proxies
+    # Try checking untested proxies in parallel (thread-safe, network-only)
     proxies = db_get_proxies(status="untested")
-    for p in proxies:
-        is_ok, ms, ip, proto = check_proxy(p["proxy"])
-        if is_ok:
-            # If protocol changed, update the stored proxy string
-            if proto and proto not in p["proxy"]:
-                from db.models import get_db
-                conn = get_db()
-                parsed = parse_proxy(p["proxy"])
-                if parsed and parsed['type'] != proto:
-                    if parsed['user']:
-                        new_str = f"{proto}://{parsed['user']}:{parsed['pass_']}@{parsed['host']}:{parsed['port']}"
+    if proxies:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        
+        chunk_size = 20
+        for i in range(0, min(len(proxies), 100), chunk_size):
+            chunk = proxies[i:i+chunk_size]
+            logger.info(f"Checking {len(chunk)} untested proxies in parallel...")
+            
+            def test_one(p_item):
+                is_ok, ms, ip, proto = check_proxy(p_item["proxy"], timeout=8)
+                return p_item, is_ok, ms, ip, proto
+
+            working_found = None
+            with ThreadPoolExecutor(max_workers=chunk_size) as executor:
+                futures = {executor.submit(test_one, p): p for p in chunk}
+                for future in as_completed(futures):
+                    p_item, is_ok, ms, ip, proto = future.result()
+                    if is_ok and not working_found:
+                        working_found = (p_item, ms, ip, proto)
                     else:
-                        new_str = f"{proto}://{parsed['host']}:{parsed['port']}"
-                    conn.execute("UPDATE proxies SET proxy=?, type=? WHERE id=?", (new_str, proto, p["id"]))
-                    conn.commit()
-                    logger.info(f"Proxy protocol auto-corrected: {p['proxy']} → {new_str}")
-                    update_proxy_status(p["id"], "working", ms)
-                    return new_str
-            update_proxy_status(p["id"], "working", ms)
-            logger.info(f"Proxy verified: {ip} ({ms}ms)")
-            return p["proxy"]
-        else:
-            update_proxy_status(p["id"], "failed")
+                        update_proxy_status(p_item["id"], "failed")
+            
+            if working_found:
+                p_item, ms, ip, proto = working_found
+                # Protocol correction
+                if proto and proto not in p_item["proxy"]:
+                    from db.models import get_db
+                    conn = get_db()
+                    parsed = parse_proxy(p_item["proxy"])
+                    if parsed and parsed['type'] != proto:
+                        if parsed['user']:
+                            new_str = f"{proto}://{parsed['user']}:{parsed['pass_']}@{parsed['host']}:{parsed['port']}"
+                        else:
+                            new_str = f"{proto}://{parsed['host']}:{parsed['port']}"
+                        conn.execute("UPDATE proxies SET proxy=?, type=? WHERE id=?", (new_str, proto, p_item["id"]))
+                        conn.commit()
+                        p_item["proxy"] = new_str
+                
+                update_proxy_status(p_item["id"], "working", ms)
+                logger.info(f"Found working proxy in parallel check: {p_item['proxy']} ({ms}ms)")
+                return p_item["proxy"]
 
     # Try failed ones again (maybe temporary)
     proxies = db_get_proxies(status="failed")
-    for p in proxies[:5]:
-        is_ok, ms, ip, proto = check_proxy(p["proxy"])
-        if is_ok:
-            # Same protocol correction logic as above
-            if proto and proto not in p["proxy"]:
-                from db.models import get_db
-                conn = get_db()
-                parsed = parse_proxy(p["proxy"])
-                if parsed and parsed['type'] != proto:
-                    if parsed['user']:
-                        new_str = f"{proto}://{parsed['user']}:{parsed['pass_']}@{parsed['host']}:{parsed['port']}"
-                    else:
-                        new_str = f"{proto}://{parsed['host']}:{parsed['port']}"
-                    conn.execute("UPDATE proxies SET proxy=?, type=? WHERE id=?", (new_str, proto, p["id"]))
-                    conn.commit()
-                    update_proxy_status(p["id"], "working", ms)
-                    return new_str
-            update_proxy_status(p["id"], "working", ms)
-            return p["proxy"]
+    if proxies:
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        chunk = proxies[:15]
+        logger.info(f"Re-checking {len(chunk)} failed proxies in parallel...")
+        
+        def test_one(p_item):
+            is_ok, ms, ip, proto = check_proxy(p_item["proxy"], timeout=8)
+            return p_item, is_ok, ms, ip, proto
+
+        working_found = None
+        with ThreadPoolExecutor(max_workers=len(chunk)) as executor:
+            futures = {executor.submit(test_one, p): p for p in chunk}
+            for future in as_completed(futures):
+                p_item, is_ok, ms, ip, proto = future.result()
+                if is_ok and not working_found:
+                    working_found = (p_item, ms, ip, proto)
+                else:
+                    update_proxy_status(p_item["id"], "failed")
+        
+        if working_found:
+            p_item, ms, ip, proto = working_found
+            update_proxy_status(p_item["id"], "working", ms)
+            logger.info(f"Found working proxy in failed re-checks: {p_item['proxy']} ({ms}ms)")
+            return p_item["proxy"]
 
     return None
 
