@@ -121,6 +121,7 @@ class VoteEngine:
                 driver = webdriver.Chrome(service=service, options=chrome_options)
 
         driver.set_window_size(1280, 720)
+        self.driver = driver
         return driver
 
     def _random_delay(self, min_s: float = 1.0, max_s: float = 3.0):

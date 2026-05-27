@@ -389,13 +389,20 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
 
         # Login with first account
         acc = accounts[0]
-        if engine.login(acc["email"], acc["password"]):
+        login_success = False
+        try:
+            login_success = engine.login(acc["email"], acc["password"])
+        except Exception as lex:
+            logger.error(f"Login attempt threw exception: {lex}")
+
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        
+        if login_success:
             # Navigate to votes page
             engine.driver.get("https://mmotop.ru/users/votes")
             engine._random_delay(4, 6)
 
             # Take screenshot
-            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"votes_page_{ts}.png"
             filepath = os.path.join("screenshots", filename)
             os.makedirs("screenshots", exist_ok=True)
@@ -420,7 +427,27 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
                 parse_mode=ParseMode.MARKDOWN
             )
         else:
+            # Try to take screenshot of failure page if driver is active
+            filepath = ""
+            if engine.driver:
+                try:
+                    filename = f"login_failed_{ts}.png"
+                    filepath = os.path.join("screenshots", filename)
+                    os.makedirs("screenshots", exist_ok=True)
+                    engine.driver.save_screenshot(filepath)
+                except Exception as sex:
+                    logger.error(f"Failed to capture login error screenshot: {sex}")
+            
             engine.close()
+            
+            if filepath and os.path.exists(filepath):
+                await client.send_photo(
+                    user_id,
+                    photo=filepath,
+                    caption=f"❌ **Ошибка входа**\nНе удалось авторизоваться под {acc['email']}. Посмотрите скриншот экрана ошибки выше.",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            
             await callback.message.edit_text(
                 "❌ **Ошибка входа**\n"
                 "Не удалось войти на сайт. Проверь логин/пароль.",
