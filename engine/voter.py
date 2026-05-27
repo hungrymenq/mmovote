@@ -89,6 +89,10 @@ class VoteEngine:
                 logger.warning(f"Failed to launch with SeleniumBase uc=False: {e2}. Falling back to standard selenium.webdriver.Chrome...")
                 from selenium import webdriver
                 from selenium.webdriver.chrome.options import Options
+                from selenium.webdriver.chrome.service import Service
+
+                termux_chrome = "/data/data/com.termux/files/usr/bin/chromium"
+                termux_driver = "/data/data/com.termux/files/usr/bin/chromedriver"
 
                 chrome_options = Options()
                 if config.HEADLESS:
@@ -100,10 +104,21 @@ class VoteEngine:
                 
                 if proxy:
                     chrome_options.add_argument(f"--proxy-server={proxy}")
-                if config.CHROMIUM_PATH:
+
+                # Configure Termux specific paths if they exist
+                if os.path.exists(termux_chrome):
+                    logger.info(f"Termux detected. Using system chromium: {termux_chrome}")
+                    chrome_options.binary_location = termux_chrome
+                elif config.CHROMIUM_PATH:
                     chrome_options.binary_location = config.CHROMIUM_PATH
 
-                driver = webdriver.Chrome(options=chrome_options)
+                if os.path.exists(termux_driver):
+                    logger.info(f"Termux detected. Using system chromedriver: {termux_driver}")
+                    service = Service(executable_path=termux_driver)
+                else:
+                    service = Service()
+
+                driver = webdriver.Chrome(service=service, options=chrome_options)
 
         driver.set_window_size(1280, 720)
         return driver
