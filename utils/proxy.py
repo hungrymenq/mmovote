@@ -1,0 +1,352 @@
+"""
+Proxy management: check, format, rotate, scrape free proxies
+"""
+import re
+import time
+import random
+import logging
+import requests
+from typing import Optional, List
+
+import config
+from db.models import (
+    add_proxy as db_add_proxy,
+    get_proxies as db_get_proxies,
+    get_working_proxy as db_get_working,
+    update_proxy_status,
+    delete_proxy,
+    get_all_accounts,
+    add_log,
+)
+
+logger = logging.getLogger("mmovote.proxy")
+
+PROXY_PATTERNS = [
+    r'^(?:(https?|socks4|socks5)://)?([^:]+):([^@]+)@([^:]+):(\d+)$',
+    r'^(https?|socks4|socks5)://([^:]+):(\d+)$',
+    r'^([^:]+):(\d+)$',
+    r'^([^:]+):([^@]+)@([^:]+):(\d+)$',
+]
+
+# Port → most likely protocol (used when parsing bare ip:port)
+PORT_PROTOCOL_HINTS = {
+    80: 'http', 8080: 'http', 3128: 'http', 8888: 'http',
+    8000: 'http', 8081: 'http', 9090: 'http', 9999: 'http',
+    8118: 'http', 8082: 'http', 80: 'http', 443: 'http',
+    1080: 'socks5', 1081: 'socks5', 9050: 'socks5',
+    4145: 'socks5', 4153: 'socks5',
+    10800: 'socks5', 1025: 'socks5',
+}
+
+
+def _guess_protocol(host: str, port: int) -> str:
+    """Guess proxy protocol from port number. Default: http"""
+    return PORT_PROTOCOL_HINTS.get(port, 'http')
+
+
+def parse_proxy(proxy_str: str) -> Optional[dict]:
+    """Parse proxy string into components"""
+    proxy_str = proxy_str.strip()
+    for pattern in PROXY_PATTERNS:
+        m = re.match(pattern, proxy_str)
+        if m:
+            groups = m.groups()
+            proto = groups[0] or 'http'
+            if len(groups) == 5:
+                return dict(type=proto, host=groups[3], port=int(groups[4]),
+                            user=groups[1], pass_=groups[2],
+                            str=f"{proto}://{groups[1]}:{groups[2]}@{groups[3]}:{groups[4]}")
+            elif len(groups) == 3:
+                return dict(type=proto, host=groups[1], port=int(groups[2]),
+                            user='', pass_='',
+                            str=f"{proto}://{groups[1]}:{groups[2]}")
+            elif len(groups) == 2:
+                proto = _guess_protocol(groups[0], int(groups[1]))
+                return dict(type=proto, host=groups[0], port=int(groups[1]),
+                            user='', pass_='',
+                            str=f"{proto}://{groups[0]}:{groups[1]}")
+            elif len(groups) == 4:
+                return dict(type='http', host=groups[2], port=int(groups[3]),
+                            user=groups[0], pass_=groups[1],
+                            str=f"http://{groups[0]}:{groups[1]}@{groups[2]}:{groups[3]}")
+    return None
+
+
+def check_proxy(proxy_str: str, timeout: int = 10) -> tuple:
+    """
+    Test if proxy works using multiple test URLs (fallback chain).
+    Tries the stored protocol first, then falls back to HTTP → SOCKS5 → SOCKS4.
+
+    Returns: (is_working: bool, response_time_ms: int, ip: str, protocol: str)
+    """
+    parsed = parse_proxy(proxy_str)
+    if not parsed:
+        return False, 0, "", ""
+
+    base_host = parsed['host']
+    base_port = parsed['port']
+    base_user = parsed['user']
+    base_pass = parsed['pass_']
+
+    test_urls = [
+        "https://httpbin.org/ip",
+        "https://api.ipify.org",
+        "https://ipinfo.io/ip",
+        "https://icanhazip.com",
+    ]
+
+    # Build ordered list of protocols to try: stored first, then fallbacks
+    protocols_to_try = ['http', 'socks5', 'socks4']
+    stored_proto = parsed['type']
+    # Move stored_proto to front
+    if stored_proto in protocols_to_try:
+        protocols_to_try.remove(stored_proto)
+    protocols_to_try.insert(0, stored_proto)
+
+    for proto in protocols_to_try:
+        if base_user:
+            test_str = f"{proto}://{base_user}:{base_pass}@{base_host}:{base_port}"
+        else:
+            test_str = f"{proto}://{base_host}:{base_port}"
+
+        proxies = {"http": test_str, "https": test_str}
+
+        for test_url in test_urls:
+            try:
+                start = time.time()
+                resp = requests.get(test_url, proxies=proxies, timeout=timeout)
+                elapsed = int((time.time() - start) * 1000)
+                if resp.status_code == 200:
+                    ip = resp.text.strip()[:40]
+                    logger.debug(f"Proxy works via {proto}: {ip} ({elapsed}ms)")
+                    return True, elapsed, ip, proto
+            except Exception:
+                continue
+
+    return False, 0, "", ""
+
+
+def check_proxy_http_bin(proxy_str: str, timeout: int = 10) -> tuple:
+    """Simple proxy check using httpbin"""
+    return check_proxy(proxy_str, timeout)
+
+
+def import_proxies_from_text(text: str) -> tuple:
+    """Import proxies from multiline text. Returns (added, failed)"""
+    added = 0
+    failed = 0
+    for line in text.strip().split('\n'):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parsed = parse_proxy(line)
+        if parsed and db_add_proxy(parsed['str'], parsed['type']):
+            added += 1
+        else:
+            failed += 1
+    return added, failed
+
+
+def get_working_proxy_for_vote() -> Optional[str]:
+    """Get a verified working proxy, or try to find one"""
+    # First, try existing working proxies
+    proxy = db_get_working()
+    if proxy:
+        return proxy
+
+    # Try checking untested proxies
+    proxies = db_get_proxies(status="untested")
+    for p in proxies:
+        is_ok, ms, ip, proto = check_proxy(p["proxy"])
+        if is_ok:
+            # If protocol changed, update the stored proxy string
+            if proto and proto not in p["proxy"]:
+                from db.models import get_db
+                conn = get_db()
+                parsed = parse_proxy(p["proxy"])
+                if parsed and parsed['type'] != proto:
+                    if parsed['user']:
+                        new_str = f"{proto}://{parsed['user']}:{parsed['pass_']}@{parsed['host']}:{parsed['port']}"
+                    else:
+                        new_str = f"{proto}://{parsed['host']}:{parsed['port']}"
+                    conn.execute("UPDATE proxies SET proxy=?, type=? WHERE id=?", (new_str, proto, p["id"]))
+                    conn.commit()
+                    logger.info(f"Proxy protocol auto-corrected: {p['proxy']} → {new_str}")
+                    update_proxy_status(p["id"], "working", ms)
+                    return new_str
+            update_proxy_status(p["id"], "working", ms)
+            logger.info(f"Proxy verified: {ip} ({ms}ms)")
+            return p["proxy"]
+        else:
+            update_proxy_status(p["id"], "failed")
+
+    # Try failed ones again (maybe temporary)
+    proxies = db_get_proxies(status="failed")
+    for p in proxies[:5]:
+        is_ok, ms, ip, proto = check_proxy(p["proxy"])
+        if is_ok:
+            # Same protocol correction logic as above
+            if proto and proto not in p["proxy"]:
+                from db.models import get_db
+                conn = get_db()
+                parsed = parse_proxy(p["proxy"])
+                if parsed and parsed['type'] != proto:
+                    if parsed['user']:
+                        new_str = f"{proto}://{parsed['user']}:{parsed['pass_']}@{parsed['host']}:{parsed['port']}"
+                    else:
+                        new_str = f"{proto}://{parsed['host']}:{parsed['port']}"
+                    conn.execute("UPDATE proxies SET proxy=?, type=? WHERE id=?", (new_str, proto, p["id"]))
+                    conn.commit()
+                    update_proxy_status(p["id"], "working", ms)
+                    return new_str
+            update_proxy_status(p["id"], "working", ms)
+            return p["proxy"]
+
+    return None
+
+
+def assign_proxy_to_account(account_id: int, proxy_str: str) -> bool:
+    """Assign a specific proxy to an account"""
+    from db.models import get_db
+    conn = get_db()
+    try:
+        conn.execute("UPDATE accounts SET proxy=? WHERE id=?", (proxy_str, account_id))
+        conn.commit()
+        add_log(account_id, "proxy_assigned", proxy_str[:50])
+        return True
+    except:
+        return False
+
+
+def scrape_geonode_proxies() -> List[str]:
+    """
+    Scrape free proxies from geonode.com
+    Returns list of proxy strings
+    """
+    proxies = []
+
+    # Source 1: Geonode API
+    try:
+        url = "https://proxylist.geonode.com/api/proxy-list"
+        params = {
+            "limit": 50,
+            "page": 1,
+            "sort_by": "lastChecked",
+            "sort_type": "desc",
+            "protocols": "http,https,socks4,socks5",
+        }
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code == 200:
+            data = resp.json()
+            for item in data.get("data", []):
+                ip = item.get("ip", "")
+                port = item.get("port", "")
+                protocols = item.get("protocols", ["http"])
+                if ip and port:
+                    proto = protocols[0] if protocols else "http"
+                    proxy_str = f"{proto}://{ip}:{port}"
+                    proxies.append(proxy_str)
+            if proxies:
+                logger.info(f"Geonode API: {len(proxies)} proxies")
+                return proxies
+    except Exception as e:
+        logger.warning(f"Geonode API error: {e}")
+
+    # Source 2: Geonode HTML page (free-proxy-list)
+    try:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        }
+        resp = requests.get(
+            "https://geonode.com/free-proxy-list",
+            headers=headers,
+            timeout=15
+        )
+        if resp.status_code == 200:
+            html = resp.text
+            # HTML table rows: <tr><td>ip</td><td>port</td><td>...</td><td>protocol</td></tr>
+            ip_port_pattern = re.compile(
+                r'<tr[^>]*>.*?<td[^>]*>(\d+\.\d+\.\d+\.\d+)</td>'
+                r'.*?<td[^>]*>(\d+)</td>.*?'
+                r'<td[^>]*>([^<]+)</td>',  # protocol
+                re.DOTALL
+            )
+            for match in ip_port_pattern.finditer(html):
+                ip = match.group(1)
+                port = match.group(2)
+                proto = match.group(3).strip().lower()
+                if proto.startswith("socks5"):
+                    proto = "socks5"
+                elif proto.startswith("socks4"):
+                    proto = "socks4"
+                else:
+                    proto = "http"
+                proxies.append(f"{proto}://{ip}:{port}")
+
+            # Also try JSON data embedded in the page
+            json_pattern = re.search(
+                r'{"ip":\s*"(\d+\.\d+\.\d+\.\d+)"[^}]*"port":\s*(\d+)[^}]*"protocols":\s*\["([^"]+)"',
+                html
+            )
+            if not proxies and not json_pattern:
+                # Try simpler regex: just find ip:port patterns
+                simple_pattern = re.findall(
+                    r'(\d+\.\d+\.\d+\.\d+):(\d+)',
+                    html
+                )
+                for ip, port in set(simple_pattern):
+                    if int(port) in (80, 8080, 3128, 1080, 8888, 9999, 4153):
+                        proto = _guess_protocol(ip, int(port))
+                        proxies.append(f"{proto}://{ip}:{port}")
+
+        if proxies:
+            # Deduplicate
+            proxies = list(set(proxies))
+            logger.info(f"Geonode HTML: {len(proxies)} proxies")
+            return proxies
+    except Exception as e:
+        logger.warning(f"Geonode HTML scrape error: {e}")
+
+    # Source 3: TheSpeedX/PROXY-List (GitHub raw)
+    try:
+        resp = requests.get(
+            "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+            timeout=10
+        )
+        if resp.status_code == 200:
+            for line in resp.text.strip().split('\n'):
+                line = line.strip()
+                if line and ':' in line:
+                    proxies.append(f"http://{line}")
+    except Exception as e:
+        logger.warning(f"TheSpeedX scrape error: {e}")
+
+    # Source 4: proxyscrape.com
+    try:
+        resp = requests.get(
+            "https://api.proxyscrape.com/v2/?request=displayproxies"
+            "&protocol=http&timeout=10000&country=all&ssl=all&anonymity=all",
+            timeout=10
+        )
+        if resp.status_code == 200:
+            for line in resp.text.strip().split('\n'):
+                line = line.strip()
+                if line and ':' in line:
+                    proxies.append(f"http://{line}")
+    except Exception as e:
+        logger.warning(f"ProxyScrape error: {e}")
+
+    return list(set(proxies))
+
+
+def get_proxy_formats_help() -> str:
+    return (
+        "📋 **Форматы прокси (каждый с новой строки):**\n\n"
+        "`http://user:pass@ip:port`\n"
+        "`socks5://user:pass@ip:port`\n"
+        "`ip:port`\n"
+        "`user:pass@ip:port`\n\n"
+        "Или нажми кнопку «🌍 Спарсить бесплатные» — "
+        "бот сам найдет рабочие прокси из открытых источников."
+    )

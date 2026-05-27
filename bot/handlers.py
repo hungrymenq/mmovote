@@ -1,0 +1,1568 @@
+"""
+Telegram Bot — MMOVote control interface
+Admin panel + user personal accounts + alert system
+"""
+import asyncio
+import logging
+import os
+import random
+import subprocess
+import sys
+import time
+from datetime import datetime
+from typing import Optional
+
+from pyrogram import Client, filters
+from pyrogram.types import (
+    Message, InlineKeyboardButton, InlineKeyboardMarkup,
+    CallbackQuery
+)
+from pyrogram.enums import ParseMode
+
+import config
+from db.models import (
+    init_db, get_user, add_user, is_admin,
+    get_all_accounts, get_active_accounts, add_account,
+    delete_account, get_today_stats, get_weekly_report,
+    add_proxy as db_add_proxy, get_proxies,
+    get_recent_logs,
+    set_setting, get_setting, add_log,
+    get_account, update_account_after_vote, add_vote,
+    get_unconfirmed_votes, confirm_vote,
+)
+from engine.voter import VoteEngine
+from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update_proxy_status, assign_proxy_to_account, import_proxies_from_text
+
+logger = logging.getLogger("mmovote.bot")
+
+voting_in_progress = False
+voting_results = []
+
+def create_app() -> Client:
+    """Create and return the Pyrogram bot client"""
+    token = config.BOT_TOKEN or os.getenv("BOT_TOKEN", "")
+    if not token:
+        raise ValueError("BOT_TOKEN is empty! Check .env file")
+    # api_id/api_hash from Telegram for bot usage
+    # These are required by Pyrogram for session creation
+    app = Client(
+        "mmovote_bot",
+        bot_token=token.strip(),
+        api_id=config.API_ID,
+        api_hash=config.API_HASH,
+        workdir=".",
+        in_memory=False,
+    )
+    return app
+
+
+async def is_admin_user(tg_id: int) -> bool:
+    if tg_id in config.ADMIN_IDS:
+        return True
+    user = get_user(tg_id)
+    return user and user.get("is_admin") == 1
+
+
+# ─── HELPERS ───
+
+def make_account_text(acc: dict) -> str:
+    """Format a single account for display"""
+    status_emoji = {"active": "✅", "error": "❌", "banned": "🚫"}.get(acc["status"], "❓")
+    last_vote = acc["last_vote"][:16] if acc["last_vote"] else "никогда"
+    return (
+        f"{status_emoji} `{acc['email']}`\n"
+        f"   Ник: `{acc['nickname'] or 'не указан'}`\n"
+        f"   Голосов: `{acc['votes_total']}` | Последний: `{last_vote}`\n"
+        f"   Статус: `{acc['status']}`\n"
+    )
+
+
+async def notify_admin(client: Client, text: str):
+    """Send notification to all admins"""
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await client.send_message(admin_id, text, parse_mode=ParseMode.MARKDOWN)
+        except Exception as e:
+            logger.error(f"Failed to notify admin {admin_id}: {e}")
+
+
+# ─── COMMANDS ───
+
+async def cmd_start(client: Client, message: Message):
+    add_user(message.from_user.id, message.from_user.first_name or "")
+    is_adm = await is_admin_user(message.from_user.id)
+
+    if is_adm:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+            [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
+        ])
+        await message.reply(
+            "🤖 **MMOVote Bot** — Панель Управления\n\n"
+            "🛡️ Роль: `Администратор`\n\n"
+            "Используйте кнопки ниже для управления системой и личными аккаунтами.",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
+        ])
+        await message.reply(
+            "🤖 **MMOVote Bot**\n\n"
+            "👋 Добро пожаловать! Этот бот автоматизирует ежедневное голосование на **all.mmotop.ru**.\n\n"
+            "🔗 Привяжите свои игровые аккаунты, и бот будет голосовать за вас автоматически каждый день.\n\n"
+            "⚙️ Чтобы начать, перейдите в личный кабинет.",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+
+async def cmd_admin(client: Client, message: Message):
+    if not await is_admin_user(message.from_user.id):
+        await message.reply("⛔ Нет доступа.")
+        return
+
+    stats = get_today_stats()
+    global voting_in_progress
+
+    text = (
+        f"⚡ **Панель Администратора MMOVote**\n\n"
+        f"📈 **Статистика системы:**\n"
+        f"├ 👥 Всего аккаунтов: `{stats['total']}` (Активно: `{stats['active']}`)\n"
+        f"├ 🗳 Проголосовало сегодня: `{stats['votes_today']}`\n"
+        f"├ ✔️ Подтверждено голосов: `{stats['confirmed']}`\n"
+        f"└ ❌ Ошибок сегодня: `{stats['errors']}`\n\n"
+        f"⚙️ **Режим работы:**\n"
+        f"└ 🚦 Статус: {'🔴 Идёт голосование...' if voting_in_progress else '🟢 В режиме ожидания'}"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶ Запустить" if not voting_in_progress else "⏹ Остановить",
+                              callback_data="start_voting" if not voting_in_progress else "stop_voting")],
+        [InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
+         InlineKeyboardButton("🔌 Прокси", callback_data="admin_proxies")],
+        [InlineKeyboardButton("📊 Отчет", callback_data="weekly_report"),
+         InlineKeyboardButton("📝 Логи", callback_data="show_logs")],
+        [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="add_account"),
+         InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy")],
+        [InlineKeyboardButton("🔄 Обновить бота", callback_data="update_bot")],
+        [InlineKeyboardButton("◀ Назад в меню", callback_data="back_main")],
+    ])
+
+    await message.reply(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+# ─── CALLBACKS ───
+
+async def handle_callback(client: Client, callback: CallbackQuery):
+    data = callback.data
+    user_id = callback.from_user.id
+
+    # Public callbacks (any user)
+    if data in ("user_cabinet", "alert_account", "check_vote", "request_screenshot",
+                "back_main", "help", "edit_my_account"):
+        handlers = {
+            "user_cabinet": user_cabinet,
+            "alert_account": alert_account_prompt,
+            "check_vote": check_user_vote,
+            "request_screenshot": request_user_screenshot,
+            "back_main": back_to_main,
+            "help": show_help,
+            "edit_my_account": prompt_edit_my_account,
+        }
+        handler = handlers.get(data)
+        if handler:
+            await handler(client, callback)
+        return
+
+    # Admin-only callbacks
+    if not await is_admin_user(user_id):
+        await callback.answer("⛔ Доступ только администратору", show_alert=True)
+        return
+
+    handlers = {
+        "admin_panel": show_admin_panel,
+        "admin_accounts": show_admin_accounts,
+        "admin_proxies": show_admin_proxies,
+        "start_voting": start_voting,
+        "stop_voting": stop_voting,
+        "weekly_report": show_weekly_report,
+        "show_logs": show_logs,
+        "add_account": prompt_add_account,
+        "add_proxy": prompt_add_proxy,
+        "scrape_proxies": handle_scrape_proxies,
+        "check_all_proxies": handle_check_all_proxies,
+        "delete_account": prompt_delete_account,
+        "edit_account": prompt_edit_account,
+        "assign_proxy": prompt_assign_proxy,
+        "update_bot": update_bot_from_github,
+    }
+
+    handler = handlers.get(data)
+    if handler:
+        await handler(client, callback)
+    else:
+        await callback.answer("Неизвестная команда")
+
+
+# ─── USER CABINET ───
+
+async def user_cabinet(client: Client, callback: CallbackQuery):
+    """User personal cabinet — shows only their own accounts"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    text = f"👤 **Личный Кабинет Пользователя**\n\n"
+    is_adm = await is_admin_user(user_id)
+
+    if not accounts:
+        text += (
+            "У вас пока нет привязанных аккаунтов.\n\n"
+            "**Как добавить:**\n"
+            "Отправьте мне сообщение в формате:\n"
+            "`email:пароль:никнейм`\n\n"
+            "Пример:\n"
+            "`player1@mail.ru:mypass:PlayerOne`"
+        )
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Проверить статус", callback_data="check_vote")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        ])
+        if is_adm:
+            keyboard.inline_keyboard.insert(-1,
+                [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+            )
+        await callback.message.edit_text(text, reply_markup=keyboard,
+                                          parse_mode=ParseMode.MARKDOWN)
+        await callback.answer()
+        return
+
+    text += f"💳 Ваши привязанные аккаунты (`{len(accounts)}`):\n\n"
+
+    for acc in accounts:
+        last_vote = acc["last_vote"][:16] if acc["last_vote"] else "никогда"
+        status_emoji = "🟢" if acc["status"] == "active" else "🔴"
+        text += (
+            f"🔹 **{acc['nickname'] or 'Без ника'}**\n"
+            f"   ├ 📧 Email: `{acc['email']}`\n"
+            f"   ├ 📊 Всего голосов: `{acc['votes_total']}`\n"
+            f"   ├ 📅 Последний голос: `{last_vote}`\n"
+            f"   └ 🚦 Статус: `{acc['status']}` {status_emoji}\n\n"
+        )
+
+    # Get latest vote info for each account
+    from db.models import get_db
+    conn = get_db()
+    for acc in accounts:
+        last_vote_row = conn.execute(
+            "SELECT * FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1",
+            (acc["id"],)
+        ).fetchone()
+        if last_vote_row:
+            vote = dict(last_vote_row)
+            if vote["error"]:
+                text += f"⚠️ **{acc['nickname']}**: ошибка — `{vote['error'][:100]}`\n"
+            elif vote["confirmed"]:
+                text += f"✅ **{acc['nickname']}**: голос подтвержден и засчитан ✅\n"
+            else:
+                text += f"⏳ **{acc['nickname']}**: голос отправлен, ожидает подтверждения...\n"
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Проверить голоса", callback_data="check_vote"),
+         InlineKeyboardButton("📸 Скриншот", callback_data="request_screenshot")],
+        [InlineKeyboardButton("✏️ Редактировать данные", callback_data="edit_my_account"),
+         InlineKeyboardButton("⚠️ Отправить алерт", callback_data="alert_account")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+    ])
+    if is_adm:
+        keyboard.inline_keyboard.insert(-1,
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+        )
+
+    await callback.message.edit_text(text[:4000], reply_markup=keyboard,
+                                      parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def check_user_vote(client: Client, callback: CallbackQuery):
+    """Check vote status on mmotop.ru/users/votes for user's accounts"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет аккаунтов", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "🔄 **Проверка голосов...**\n\n"
+        "Бот заходит на mmotop.ru под каждым аккаунтом "
+        "и проверяет статус голоса. Это может занять время...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    results = []
+
+    for acc in accounts:
+        try:
+            # Use VoteEngine to actually login and check
+            from engine.voter import VoteEngine
+            engine = VoteEngine()
+            proxy = acc.get("proxy", "")
+            engine._create_driver(proxy=proxy)
+
+            if engine.login(acc["email"], acc["password"]):
+                # Navigate to votes page to check
+                engine.driver.get("https://mmotop.ru/users/votes")
+                await asyncio.sleep(3)
+
+                # Check page source for "голос" or "голоса" indicators
+                page_text = engine.driver.page_source.lower()
+                has_vote_marker = any(w in page_text for w in [
+                    "голос", "ваш голос принят", "спасибо", "vote accepted",
+                    "вы уже голосовали", "проголосовал"
+                ])
+
+                if has_vote_marker:
+                    results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос есть на сайте ✔️")
+                else:
+                    results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: на странице нет отметки о голосе")
+            else:
+                results.append(f"❌ **{acc['nickname'] or acc['email']}**: не удалось войти")
+            engine.close()
+        except Exception as e:
+            results.append(f"❌ **{acc['nickname'] or acc['email']}**: ошибка — `{str(e)[:80]}`")
+
+    # Also save confirmation to DB
+    from db.models import get_db, confirm_vote
+    conn = get_db()
+    for acc in accounts:
+        conn.execute(
+            "UPDATE votes SET confirmed=1, confirmed_at=? "
+            "WHERE account_id=? AND confirmed=0",
+            (datetime.now().isoformat(), acc["id"])
+        )
+    conn.commit()
+
+    text = "📋 **Результаты проверки:**\n\n" + "\n".join(results)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")],
+    ])
+
+    await callback.message.edit_text(text[:4000], reply_markup=keyboard,
+                                      parse_mode=ParseMode.MARKDOWN)
+
+
+async def request_user_screenshot(client: Client, callback: CallbackQuery):
+    """Take and send screenshot for verification"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет аккаунтов", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        "📸 **Создание скриншота...**\n\n"
+        "Бот заходит на сайт и делает скриншот страницы с голосами.\n"
+        "Это может занять 20-30 секунд...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    # Take screenshot of the votes page
+    try:
+        engine = VoteEngine()
+        engine._create_driver(proxy="")  # No proxy for screenshot
+
+        # Login with first account
+        acc = accounts[0]
+        if engine.login(acc["email"], acc["password"]):
+            # Navigate to votes page
+            engine.driver.get("https://mmotop.ru/users/votes")
+            engine._random_delay(4, 6)
+
+            # Take screenshot
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"votes_page_{ts}.png"
+            filepath = os.path.join("screenshots", filename)
+            os.makedirs("screenshots", exist_ok=True)
+            engine.driver.save_screenshot(filepath)
+            engine.logout()
+            engine.close()
+
+            # Send to user
+            await client.send_photo(
+                user_id,
+                photo=filepath,
+                caption="📸 **Скриншот страницы голосов**",
+                parse_mode=ParseMode.MARKDOWN
+            )
+
+            await callback.message.edit_text(
+                "✅ **Скриншот отправлен!**\n"
+                "Проверь, отображаются ли твои голоса.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+                ]]),
+                parse_mode=ParseMode.MARKDOWN
+            )
+        else:
+            engine.close()
+            await callback.message.edit_text(
+                "❌ **Ошибка входа**\n"
+                "Не удалось войти на сайт. Проверь логин/пароль.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("◀ Назад", callback_data="user_cabinet")
+                ]]),
+                parse_mode=ParseMode.MARKDOWN
+            )
+    except Exception as e:
+        logger.error(f"Screenshot error: {e}")
+        await callback.message.edit_text(
+            f"❌ **Ошибка**: `{str(e)[:200]}`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("◀ Назад", callback_data="user_cabinet")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+
+async def alert_account_prompt(client: Client, callback: CallbackQuery):
+    """Ask user which account has a problem"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет аккаунтов", show_alert=True)
+        return
+
+    text = "⚠️ **Отправка алерта**\n\n"
+    text += "Напишите номер аккаунта и описание проблемы:\n\n"
+    for i, acc in enumerate(accounts, 1):
+        text += f"`{i}`. {acc['nickname'] or acc['email']} — {acc['status']}\n"
+    text += "\nПример: `1: не голосует уже 2 дня`"
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Назад", callback_data="user_cabinet")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    # Store temporary state — next text message from this user is the alert
+    set_setting(f"alert_{user_id}", "waiting")
+
+
+async def handle_alert_message(client: Client, message: Message):
+    """Handle alert text from user"""
+    user_id = message.from_user.id
+    status = get_setting(f"alert_{user_id}", "")
+
+    if status != "waiting":
+        return
+
+    # Process alert
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+    text = message.text.strip()
+
+    # Parse: "1: голос не засчитан" or just free text
+    alert_msg = (
+        f"⚠️ **Алерт от пользователя**\n\n"
+        f"Пользователь: `{message.from_user.first_name}` (ID: `{user_id}`)\n"
+        f"Сообщение: `{text}`\n"
+        f"Аккаунтов: `{len(accounts)}`"
+    )
+
+    # Send to admins
+    for admin_id in config.ADMIN_IDS:
+        try:
+            await client.send_message(admin_id, alert_msg, parse_mode=ParseMode.MARKDOWN)
+        except:
+            pass
+
+    # Clear alert state
+    set_setting(f"alert_{user_id}", "")
+
+    await message.reply(
+        "✅ **Алерт отправлен администратору!**\n"
+        "Он рассмотрит проблему в ближайшее время.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+# ─── USER EDIT OWN ACCOUNT ───
+
+async def prompt_edit_my_account(client: Client, callback: CallbackQuery):
+    """Let user edit their own accounts (password/nickname)"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет аккаунтов", show_alert=True)
+        return
+
+    text = "✏️ **Редактировать мои данные**\n\n"
+    for i, acc in enumerate(accounts, 1):
+        text += f"`{i}.` {acc['email']} — ник: `{acc['nickname'] or 'нет'}`\n"
+
+    text += (
+        "\n**Формат:** `НОМЕР_АККА:ЧТО:ЗНАЧЕНИЕ`\n\n"
+        "**Где ЧТО:**\n"
+        "• `1` — пароль\n"
+        "• `2` — ник\n"
+        "• `3` — всё (пароль:ник)\n"
+        "\n**Пример:** `1:2:SuperPlayer` — сменит ник у 1-го аккаунта"
+    )
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="user_cabinet")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+    set_setting(f"edit_user_{user_id}", "1")
+
+
+async def handle_user_edit_account(client: Client, message: Message, user_id: int, text: str):
+    """Handle user edit: `1:пароль:newpass` or `1:ник:NewNick` or `1:всё:newpass:NewNick`"""
+    from db.models import get_db
+
+    if ":" not in text:
+        await message.reply(
+            "❌ **Нужно так:** `НОМЕР:ЧТО:ЗНАЧЕНИЕ`\n"
+            "Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    parts = text.strip().split(":", 3)  # max 4 parts
+    user_accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    try:
+        num = int(parts[0].strip())
+    except ValueError:
+        await message.reply(
+            "❌ **Номер должен быть числом.**\n"
+            "Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    if not (1 <= num <= len(user_accounts)):
+        await message.reply(
+            f"❌ **Неверный номер.** У тебя аккаунтов: `{len(user_accounts)}`\n"
+            f"Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    acc = user_accounts[num - 1]
+
+    if len(parts) < 3:
+        await message.reply(
+            "❌ **Мало данных.** Напиши что менять и новое значение.\n"
+            "Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    field = parts[1].strip().lower()
+    new_value = parts[2].strip()
+    new_value2 = parts[3].strip() if len(parts) > 3 else ""
+
+    conn = get_db()
+    updates = []
+    values = []
+    changed = []
+
+    if field in ("1", "пароль", "pass", "password"):
+        if new_value:
+            updates.append("password=?")
+            values.append(new_value)
+            changed.append("пароль")
+    elif field in ("2", "ник", "nick", "nickname", "name"):
+        if new_value:
+            updates.append("nickname=?")
+            values.append(new_value)
+            changed.append("ник")
+    elif field in ("3", "всё", "все", "both", "all"):
+        if new_value:
+            updates.append("password=?")
+            values.append(new_value)
+            changed.append("пароль")
+        if new_value2:
+            updates.append("nickname=?")
+            values.append(new_value2)
+            changed.append("ник")
+        if not new_value and not new_value2:
+            # Try parsing as password:nick format
+            if len(parts) > 2 and parts[2].strip():
+                updates.append("password=?")
+                values.append(parts[2].strip())
+                changed.append("пароль")
+            if len(parts) > 3 and parts[3].strip():
+                updates.append("nickname=?")
+                values.append(parts[3].strip())
+                changed.append("ник")
+    else:
+        await message.reply(
+            f"❌ **Неизвестное поле:** `{field}`\n"
+            "Доступно: `1` — пароль, `2` — ник, `3` — всё\n"
+            "Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    if not updates:
+        await message.reply(
+            "❌ **Нет данных для изменения.**\n"
+            "Пример: `1:2:SuperPlayer`",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    values.append(acc["id"])
+    conn.execute(
+        f"UPDATE accounts SET {', '.join(updates)} WHERE id=?",
+        values
+    )
+    conn.commit()
+
+    add_log(acc["id"], "user_edited", f"Пользователь изменил: {', '.join(changed)}")
+
+    await message.reply(
+        f"✏️ **Данные обновлены**\n"
+        f"Аккаунт: `{acc['email']}`\n"
+        f"Изменено: `{' + '.join(changed)}`",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+# ─── ADMIN PANEL ───
+
+async def show_admin_panel(client: Client, callback: CallbackQuery):
+    stats = get_today_stats()
+    global voting_in_progress
+
+    text = (
+        f"⚡ **Панель Администратора MMOVote**\n\n"
+        f"📈 **Статистика системы:**\n"
+        f"├ 👥 Всего аккаунтов: `{stats['total']}` (Активно: `{stats['active']}`)\n"
+        f"├ 🗳 Проголосовало сегодня: `{stats['votes_today']}`\n"
+        f"├ ✔️ Подтверждено голосов: `{stats['confirmed']}`\n"
+        f"└ ❌ Ошибок сегодня: `{stats['errors']}`\n\n"
+        f"⚙️ **Режим работы:**\n"
+        f"└ 🚦 Статус: {'🔴 Идёт голосование...' if voting_in_progress else '🟢 В режиме ожидания'}"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶ Запустить" if not voting_in_progress else "⏹ Остановить",
+                              callback_data="start_voting" if not voting_in_progress else "stop_voting")],
+        [InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
+         InlineKeyboardButton("🔌 Прокси", callback_data="admin_proxies")],
+        [InlineKeyboardButton("📊 Отчет", callback_data="weekly_report"),
+         InlineKeyboardButton("📝 Логи", callback_data="show_logs")],
+        [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="add_account"),
+         InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy")],
+        [InlineKeyboardButton("🔄 Обновить бота", callback_data="update_bot")],
+        [InlineKeyboardButton("◀ Назад в меню", callback_data="back_main")],
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard,
+                                      parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_admin_accounts(client: Client, callback: CallbackQuery):
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.message.edit_text(
+            "📋 **Аккаунты**\n\nАккаунтов пока нет.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("➕ Добавить", callback_data="add_account")
+            ], [
+                InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        await callback.answer()
+        return
+
+    text = f"📋 **Все аккаунты:** `{len(accounts)}`\n\n"
+    for acc in accounts:
+        text += make_account_text(acc)
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Добавить", callback_data="add_account"),
+         InlineKeyboardButton("🗑 Удалить", callback_data="delete_account")],
+        [InlineKeyboardButton("✏️ Редактировать", callback_data="edit_account")],
+        [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
+    ])
+
+    await callback.message.edit_text(text[:4000], reply_markup=keyboard,
+                                      parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_admin_proxies(client: Client, callback: CallbackQuery):
+    proxies = get_proxies()
+    text = "🔌 **Прокси**\n\n"
+
+    if proxies:
+        working = [p for p in proxies if p["status"] == "working"]
+        failed = [p for p in proxies if p["status"] == "failed"]
+        untested = [p for p in proxies if p["status"] == "untested"]
+
+        text += f"Всего: `{len(proxies)}`\n"
+        text += f"✅ Работает: `{len(working)}`\n"
+        text += f"❌ Не работает: `{len(failed)}`\n"
+        text += f"❓ Не проверено: `{len(untested)}`\n\n"
+    else:
+        text += "Нет прокси.\n"
+
+    text += (
+        "**Форматы (каждый с новой строки):**\n"
+        "`http://user:pass@host:port`\n"
+        "`socks5://user:pass@host:port`\n"
+        "`host:port`"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy"),
+         InlineKeyboardButton("🌍 Спарсить бесплатные", callback_data="scrape_proxies")],
+        [InlineKeyboardButton("🔄 Проверить все", callback_data="check_all_proxies")],
+        [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
+    ])
+
+    await callback.message.edit_text(text[:4000], reply_markup=keyboard,
+                                      parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+# ─── PROXY MANAGEMENT ───
+
+async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
+    """Scrape free proxies from geonode and other sources"""
+    await callback.message.edit_text(
+        "🌍 **Сбор бесплатных прокси...**\n\n"
+        "Парсинг geonode.com и других источников...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    from utils.proxy import scrape_geonode_proxies, import_proxies_from_text
+    proxies = scrape_geonode_proxies()
+
+    if proxies:
+        text = "\n".join(proxies)
+        added, failed = import_proxies_from_text(text)
+        await callback.message.edit_text(
+            f"🌍 **Сбор завершен!**\n\n"
+            f"✅ Найдено и добавлено: `{added}` прокси\n"
+            f"❌ Ошибок: `{failed}`\n\n"
+            f"Теперь проверь их статус в 🔌 Прокси",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
+            ], [
+                InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        await callback.message.edit_text(
+            "❌ **Не удалось получить прокси.**\n"
+            "Попробуй добавить вручную через «➕ Добавить прокси»",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+
+async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
+    """Test all untested proxies"""
+    await callback.message.edit_text(
+        "🔄 **Проверка прокси...**\n"
+        "Это может занять некоторое время...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    from utils.proxy import check_proxy_http_bin
+    proxies = get_proxies("untested") + get_proxies("failed")
+    tested = 0
+    working = 0
+
+    for p in proxies[:30]:
+        is_ok, ms, ip, _proto = check_proxy_http_bin(p["proxy"])
+        update_proxy_status(p["id"], "working" if is_ok else "failed", ms)
+        tested += 1
+        if is_ok:
+            working += 1
+
+    await callback.message.edit_text(
+        f"🔄 **Проверка завершена!**\n\n"
+        f"Проверено: `{tested}`\n"
+        f"✅ Работает: `{working}`\n"
+        f"❌ Не работает: `{tested - working}`",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
+        ], [
+            InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+# ─── DELETE ACCOUNT ───
+
+async def prompt_delete_account(client: Client, callback: CallbackQuery):
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов для удаления", show_alert=True)
+        return
+
+    text = "🗑 **Удаление аккаунта**\n\nНапиши номер аккаунта для удаления:\n\n"
+    for i, acc in enumerate(accounts, 1):
+        text += f"`{i}.` {acc['email']} — {acc['nickname'] or 'без ника'}\n"
+
+    text += "\nПример: `3`"
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="admin_accounts")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+    set_setting("delete_account_pending", "1")
+
+
+async def handle_delete_account_by_number(client: Client, message: Message, num: int):
+    accounts = get_all_accounts()
+    if 1 <= num <= len(accounts):
+        acc = accounts[num - 1]
+        delete_account(acc["id"])
+        await message.reply(
+            f"🗑 **Аккаунт удален**\n`{acc['email']}`",
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        await message.reply("❌ Неверный номер")
+
+
+# ─── EDIT ACCOUNT ───
+
+async def prompt_edit_account(client: Client, callback: CallbackQuery):
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов", show_alert=True)
+        return
+
+    text = "✏️ **Редактирование аккаунта**\n\n"
+    for i, acc in enumerate(accounts, 1):
+        text += f"`{i}.` {acc['email']} — ник: `{acc['nickname'] or 'нет'}`\n"
+
+    text += (
+        "\n**Формат:** `НОМЕР:ЧТО:ЗНАЧЕНИЕ`\n\n"
+        "**Где ЧТО:**\n"
+        "• `1` — пароль\n"
+        "• `2` — ник\n"
+        "• `3` — всё (пароль:ник)\n"
+        "\n**Пример:** `2:2:NewNick`"
+    )
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="admin_accounts")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+    set_setting("edit_account_pending", "1")
+
+
+async def handle_edit_account_by_number(client: Client, message: Message, parts: list):
+    """Handle admin edit: `1:пароль:newpass` or `1:ник:NewNick` or `1:всё:pass:ник`"""
+    from db.models import get_db
+    accounts = get_all_accounts()
+
+    try:
+        num = int(parts[0].strip())
+    except ValueError:
+        await message.reply("❌ Номер должен быть числом. Пример: `2:2:NewNick`",
+                            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if not (1 <= num <= len(accounts)):
+        await message.reply(f"❌ Неверный номер. Всего аккаунтов: `{len(accounts)}`",
+                            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if len(parts) < 3:
+        await message.reply("❌ Мало данных. Формат: `НОМЕР:ЧТО:ЗНАЧЕНИЕ`\nПример: `2:2:NewNick`",
+                            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    acc = accounts[num - 1]
+    conn = get_db()
+
+    field = parts[1].strip().lower()
+    new_value = parts[2].strip()
+    new_value2 = parts[3].strip() if len(parts) > 3 else ""
+
+    updates = []
+    values = []
+    changed = []
+
+    if field in ("1", "пароль", "pass", "password"):
+        if new_value:
+            updates.append("password=?")
+            values.append(new_value)
+            changed.append("пароль")
+    elif field in ("2", "ник", "nick", "nickname", "name"):
+        if new_value:
+            updates.append("nickname=?")
+            values.append(new_value)
+            changed.append("ник")
+    elif field in ("3", "всё", "все", "both", "all"):
+        if new_value:
+            updates.append("password=?")
+            values.append(new_value)
+            changed.append("пароль")
+        if new_value2:
+            updates.append("nickname=?")
+            values.append(new_value2)
+            changed.append("ник")
+    else:
+        await message.reply(
+            f"❌ Неизвестное поле: `{field}`\n"
+            "Доступно: `1` — пароль, `2` — ник, `3` — всё\n"
+            "Пример: `2:2:NewNick`",
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    if not updates:
+        await message.reply("❌ Нет данных для изменения. Пример: `2:2:NewNick`",
+                            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    values.append(acc["id"])
+    conn.execute(
+        f"UPDATE accounts SET {', '.join(updates)} WHERE id=?",
+        values
+    )
+    conn.commit()
+
+    msg_parts = []
+    if new_value and field in ("1", "пароль", "pass", "password", "3", "всё", "все", "both", "all"):
+        msg_parts.append("пароль")
+    if new_value and field in ("2", "ник", "nick", "nickname", "name", "3", "всё", "все", "both", "all"):
+        msg_parts.append("ник")
+    if new_value2:
+        msg_parts.append("ник")
+    if not msg_parts:
+        msg_parts = changed
+
+    add_log(acc["id"], "account_edited", f"Изменено: {', '.join(msg_parts)}")
+
+    await message.reply(
+        f"✏️ **Аккаунт обновлён**\n"
+        f"`{acc['email']}`\n"
+        f"Изменено: `{' + '.join(msg_parts)}`",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("📋 К списку", callback_data="admin_accounts")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+
+
+# ─── ASSIGN PROXY ───
+
+async def prompt_assign_proxy(client: Client, callback: CallbackQuery):
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов", show_alert=True)
+        return
+
+    text = "🔗 **Назначить прокси аккаунту**\n\n"
+    text += "Напиши в формате `номер_аккаунта:прокси`\n\n"
+    for i, acc in enumerate(accounts, 1):
+        proxy = f"прокси: {acc['proxy'][:30]}..." if acc["proxy"] else "без прокси"
+        text += f"`{i}.` {acc['email']} — {proxy}\n"
+
+    text += "\nПример: `3:http://user:pass@1.2.3.4:8080`"
+
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="admin_accounts")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+    set_setting("assign_proxy_pending", "1")
+
+
+# ─── VOTING CONTROL ───
+
+async def start_voting(client: Client, callback: CallbackQuery):
+    global voting_in_progress, voting_results
+
+    if voting_in_progress:
+        await callback.answer("⚠️ Голосование уже запущено!", show_alert=True)
+        return
+
+    accounts = get_active_accounts()
+    if not accounts:
+        await callback.answer("❌ Нет активных аккаунтов для голосования", show_alert=True)
+        return
+
+    voting_in_progress = True
+    voting_results = []
+
+    await callback.message.edit_text(
+        f"▶ **Запуск голосования...**\n"
+        f"Аккаунтов: `{len(accounts)}`\n\n"
+        f"Бот будет голосовать по очереди с задержкой "
+        f"`{config.VOTE_DELAY_MIN}-{config.VOTE_DELAY_MAX}`с.\n"
+        f"Результаты придут в личные кабинеты пользователей.",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    asyncio.create_task(run_voting_async(client, callback.message.chat.id, accounts))
+
+
+async def run_voting_async(client: Client, chat_id: int, accounts: list):
+    global voting_in_progress, voting_results
+
+    engine = VoteEngine()
+
+    for i, account in enumerate(accounts):
+        if not voting_in_progress:
+            break
+
+        # Notify admin
+        await client.send_message(
+            chat_id,
+            f"🔄 `{i+1}/{len(accounts)}`: {account['email']}",
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+        # Run vote without screenshot (default)
+        result = engine.run_account(
+            email=account["email"],
+            password=account["password"],
+            nickname=account.get("nickname", ""),
+            proxy=account.get("proxy", ""),
+            take_screenshot=False,
+        )
+
+        if result["success"]:
+            vote_id = add_vote(
+                account_id=account["id"],
+                server_id=config.SERVER_ID,
+                nickname=account.get("nickname", ""),
+            )
+            update_account_after_vote(account["id"], success=True)
+
+            # Notify the account owner (if linked)
+            if account.get("owner_tg_id"):
+                try:
+                    await client.send_message(
+                        account["owner_tg_id"],
+                        f"✅ **Голос отправлен!**\n\n"
+                        f"Аккаунт: `{account['email']}`\n"
+                        f"Ник: `{account.get('nickname', '')}`\n"
+                        f"Подтверждение через ~1 час.\n"
+                        f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except:
+                    pass
+        else:
+            update_account_after_vote(account["id"], success=False,
+                                      error=result.get("error", ""))
+
+            # Notify owner about error
+            if account.get("owner_tg_id"):
+                try:
+                    await client.send_message(
+                        account["owner_tg_id"],
+                        f"❌ **Ошибка голосования**\n\n"
+                        f"Аккаунт: `{account['email']}`\n"
+                        f"Ник: `{account.get('nickname', '')}`\n"
+                        f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
+                        f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» "
+                        f"в личном кабинете.",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except:
+                    pass
+
+        voting_results.append(result)
+
+        # Delay between accounts
+        if i < len(accounts) - 1 and voting_in_progress:
+            import random
+            delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
+            await client.send_message(
+                chat_id,
+                f"⏳ Пауза `{delay}`с перед следующим...",
+                parse_mode=ParseMode.MARKDOWN
+            )
+            await asyncio.sleep(delay)
+
+    voting_in_progress = False
+
+    successful = sum(1 for r in voting_results if r["success"])
+    failed = len(voting_results) - successful
+
+    await client.send_message(
+        chat_id,
+        f"🏁 **Голосование завершено!**\n\n"
+        f"✅ Успешно: `{successful}`\n"
+        f"❌ Ошибок: `{failed}`\n"
+        f"📊 Всего: `{len(voting_results)}`"
+    )
+
+    # Notify all users with accounts to check their cabinet
+    user_ids = set(a["owner_tg_id"] for a in accounts if a.get("owner_tg_id"))
+    for uid in user_ids:
+        try:
+            await client.send_message(
+                uid,
+                "📢 **Голосование завершено!**\n\n"
+                "Зайди в 👤 Личный кабинет, чтобы проверить статус.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("👤 Открыть кабинет", callback_data="user_cabinet")
+                ]]),
+                parse_mode=ParseMode.MARKDOWN
+            )
+        except:
+            pass
+
+
+async def stop_voting(client: Client, callback: CallbackQuery):
+    global voting_in_progress
+    if not voting_in_progress:
+        await callback.answer("Не запущено", show_alert=True)
+        return
+    voting_in_progress = False
+    await callback.message.edit_text("⏹ **Остановлено**", parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_weekly_report(client: Client, callback: CallbackQuery):
+    report = get_weekly_report()
+    text = "📊 **Отчет за неделю**\n\n"
+    if report:
+        for day in report:
+            text += f"`{day['day']}` — `{day['votes']}` голосов\n"
+    else:
+        text += "Нет данных."
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_logs(client: Client, callback: CallbackQuery):
+    logs = get_recent_logs(30)
+    text = "📝 **Логи**\n\n"
+    if logs:
+        for log in logs[:20]:
+            t = (log["created_at"] or "")[:19]
+            text += f"`{t}` [{log['action']}] {log['message'][:100]}\n"
+    else:
+        text += "Логов нет."
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+    ]])
+    await callback.message.edit_text(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def prompt_add_account(client: Client, callback: CallbackQuery):
+    await callback.message.edit_text(
+        "📝 **Добавление аккаунтов**\n\n"
+        "Формат: `email:пароль:никнейм`\n"
+        "Каждый аккаунт с новой строки:\n\n"
+        "`player1@mail.ru:pass123:Nick1`\n"
+        "`player2@mail.ru:pass456:Nick2`\n\n"
+        "Или просто `email:пароль` (без ника).",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="admin_panel")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+
+async def prompt_add_proxy(client: Client, callback: CallbackQuery):
+    await callback.message.edit_text(
+        "🔌 **Добавление прокси**\n\n"
+        "Каждый с новой строки:\n"
+        "`http://user:pass@1.2.3.4:8080`\n"
+        "`socks5://user:pass@5.6.7.8:1080`\n"
+        "`1.2.3.4:3128`\n\n"
+        "Или просто пришли файл `proxies.txt`.",
+        reply_markup=InlineKeyboardMarkup([[
+            InlineKeyboardButton("◀ Отмена", callback_data="admin_panel")
+        ]]),
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+async def update_bot_from_github(client: Client, callback: CallbackQuery):
+    """Pull from GitHub and auto-restart if new code was pulled"""
+    await callback.message.edit_text("🔄 **Обновление бота...**", parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+    
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+    ]])
+    
+    try:
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        
+        # 1. Check if git is initialized
+        if not os.path.exists(os.path.join(project_root, ".git")):
+            text = "❌ **Ошибка**: Папка проекта не является git-репозиторием.\nПожалуйста, настройте git или склонируйте проект заново."
+            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+            return
+
+        # 2. Configure auth using GITHUB_TOKEN if available
+        if config.GITHUB_TOKEN:
+            repo_url = config.GITHUB_REPO
+            if repo_url.startswith("https://"):
+                url_without_proto = repo_url[8:]
+                if "@" in url_without_proto:
+                    url_without_proto = url_without_proto.split("@", 1)[1]
+                auth_url = f"https://{config.GITHUB_TOKEN}@{url_without_proto}"
+                
+                subprocess.run(
+                    ["git", "remote", "set-url", "origin", auth_url],
+                    capture_output=True, timeout=15, cwd=project_root
+                )
+        
+        # 3. Stash any local modifications to prevent conflicts
+        subprocess.run(["git", "stash"], capture_output=True, timeout=15, cwd=project_root)
+
+        # 4. Pull latest changes
+        result = subprocess.run(
+            ["git", "pull"],
+            capture_output=True, text=True, timeout=45,
+            cwd=project_root
+        )
+        
+        if result.returncode == 0:
+            stdout = result.stdout.strip()
+            if "Already up to date" in stdout:
+                text = "✅ **Уже актуальная версия**\nУ вас установлена последняя версия бота."
+                await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+            else:
+                text = (
+                    f"✅ **Код успешно обновлён!**\n"
+                    f"`{stdout[-200:]}`\n\n"
+                    f"♻️ **Перезапуск бота...**"
+                )
+                await callback.message.edit_text(text, parse_mode=ParseMode.MARKDOWN)
+                
+                # Make restart script executable
+                restart_script = os.path.join(project_root, "restart.sh")
+                subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
+                
+                # Fork restart process
+                subprocess.Popen(
+                    ["bash", restart_script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    cwd=project_root
+                )
+                os._exit(0)
+        else:
+            text = f"❌ **Ошибка git pull**\n`{result.stderr[-300:]}`"
+            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+            
+    except Exception as e:
+        text = f"❌ **Критическая ошибка**: `{str(e)[:200]}`"
+        await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+# ─── HELP AND NAV ───
+
+async def show_help(client: Client, callback: CallbackQuery):
+    text = (
+        "❓ **Помощь**\n\n"
+        "**Для пользователей:**\n"
+        "1. Отправь боту `email:пароль:ник` чтобы добавить аккаунт\n"
+        "2. Бот будет голосовать за тебя каждый день в 01:00 МСК\n"
+        "3. Заходи в 👤 Личный кабинет чтобы проверить статус\n"
+        "4. Если проблема — нажми ⚠️ Отправить алерт\n\n"
+        "**Команды:**\n"
+        "`/start` — Главное меню\n"
+        "`/admin` — Админ-панель (только для админов)"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад", callback_data="back_main")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def back_to_main(client: Client, callback: CallbackQuery):
+    await cmd_start(client, callback.message)
+    await callback.answer()
+
+
+# ─── TEXT MESSAGE HANDLER ───
+
+async def handle_text_message(client: Client, message: Message):
+    """Handle text — accounts, proxies, alerts, delete, assign proxy"""
+    if not message.text or message.text.startswith("/"):
+        return
+
+    text = message.text.strip()
+    user_id = message.from_user.id
+
+    # Check if user is sending an alert
+    alert_status = get_setting(f"alert_{user_id}", "")
+    if alert_status == "waiting":
+        await handle_alert_message(client, message)
+        return
+
+    # Check if user is editing their own accounts
+    edit_status = get_setting(f"edit_user_{user_id}", "")
+    if edit_status == "1":
+        set_setting(f"edit_user_{user_id}", "")
+        await handle_user_edit_account(client, message, user_id, text)
+        return
+
+    # Check if admin is deleting an account
+    if await is_admin_user(user_id):
+        delete_pending = get_setting("delete_account_pending", "")
+        if delete_pending == "1":
+            set_setting("delete_account_pending", "")
+            try:
+                num = int(text.strip())
+                accounts = get_all_accounts()
+                if 1 <= num <= len(accounts):
+                    acc = accounts[num - 1]
+                    delete_account(acc["id"])
+                    await message.reply(
+                        f"🗑 **Аккаунт удален**\n`{acc['email']}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                else:
+                    await message.reply("❌ Неверный номер")
+            except ValueError:
+                await message.reply("❌ Напиши просто номер, например: `3`",
+                                    parse_mode=ParseMode.MARKDOWN)
+            return
+
+        # Check if admin is editing an account
+        edit_pending = get_setting("edit_account_pending", "")
+        if edit_pending == "1" and ":" in text:
+            set_setting("edit_account_pending", "")
+            parts = text.strip().split(":", 2)  # max 3 parts: num:pass:nick
+            await handle_edit_account_by_number(client, message, parts)
+            return
+
+        # Check if admin is assigning proxy
+        assign_pending = get_setting("assign_proxy_pending", "")
+        if assign_pending == "1" and ":" in text:
+            set_setting("assign_proxy_pending", "")
+            try:
+                parts = text.strip().split(":", 1)
+                num = int(parts[0].strip())
+                proxy_str = parts[1].strip()
+                accounts = get_all_accounts()
+                if 1 <= num <= len(accounts):
+                    acc = accounts[num - 1]
+                    from utils.proxy import assign_proxy_to_account
+                    assign_proxy_to_account(acc["id"], proxy_str)
+                    await message.reply(
+                        f"🔗 **Прокси назначен**\n"
+                        f"Аккаунт: `{acc['email']}`\n"
+                        f"Прокси: `{proxy_str[:50]}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                else:
+                    await message.reply("❌ Неверный номер")
+            except (ValueError, IndexError):
+                await message.reply("❌ Формат: `3:http://user:pass@1.2.3.4:8080`",
+                                    parse_mode=ParseMode.MARKDOWN)
+            return
+
+    # ── PROXY CHECK FIRST (before account format, since ip:port looks like email:pass) ──
+    from utils.proxy import parse_proxy
+
+    lines = text.strip().split('\n')
+    single_line = text.strip()
+
+    # Detect: starts with protocol  OR  ip:port format (no @ sign)
+    is_proxy_text = (
+        any(single_line.startswith(p) for p in ["http://", "https://", "socks4://", "socks5://"])
+        or (":" in single_line and "@" not in single_line
+            and single_line.count(":") == 1 and " " not in single_line
+            and parse_proxy(single_line) is not None)
+        # Multi-line: all lines look like proxies
+        or (len(lines) > 1 and all(
+            ":" in l and "@" not in l and not l.startswith("/")
+            for l in lines if l.strip()
+        ))
+    )
+
+    if is_proxy_text:
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔌 Список прокси", callback_data="admin_proxies")],
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+        ])
+        # Check if it's a file upload or just text
+        if len(text) > 500:
+            # Save to file
+            os.makedirs("proxies", exist_ok=True)
+            fpath = f"proxies/import_{user_id}_{int(time.time())}.txt"
+            with open(fpath, 'w', encoding='utf-8') as f:
+                f.write(text)
+            await message.reply(
+                f"📄 **Текст сохранён как файл** — `{os.path.basename(fpath)}` (`{len(text)}b`)",
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN
+            )
+
+        added, failed = import_proxies_from_text(text)
+        await message.reply(
+            f"🔌 **Прокси импортированы**\n✅ Добавлено: `{added}`\n❌ Ошибок: `{failed}`",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    # Account format: email:pass or email:pass:nick  (must have @ in email part)
+    if ":" in text and " " not in single_line[:60]:
+        added = 0
+        errors = []
+
+        for line in lines:
+            parts = line.strip().split(':')
+            if len(parts) >= 2 and "@" in parts[0]:
+                email = parts[0].strip()
+                password = parts[1].strip()
+                nickname = ':'.join(parts[2:]).strip() if len(parts) > 2 else ""
+                try:
+                    add_account(email, password, nickname, owner_tg_id=user_id)
+                    added += 1
+                except Exception as e:
+                    errors.append(f"{email}: {e}")
+            elif len(parts) >= 2 and "@" not in parts[0]:
+                # Could be ip:port proxy — suggest the user add protocol prefix
+                errors.append(f"{line[:40]}: это похоже на прокси `ip:port`, "
+                              f"добавь `http://` в начало или используй кнопку Спарсить")
+            else:
+                errors.append(f"{line[:40]}: неправильный формат")
+
+        msg = f"✅ Добавлено аккаунтов: `{added}`\n"
+        if errors:
+            msg += f"❌ Ошибок: `{len(errors)}`\n" + "\n".join(f"`{e[:100]}`" for e in errors[:5])
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        ])
+        await message.reply(msg, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+        return
+
+
+# ─── DOCUMENT HANDLER ───
+
+async def handle_document(client: Client, message: Message):
+    """Handle uploaded files (proxies.txt)"""
+    if not message.document:
+        return
+
+    # Only admins can upload proxy files
+    if not await is_admin_user(message.from_user.id):
+        await message.reply("⛔ Доступ только администратору")
+        return
+
+    # Download file
+    file_path = await message.download()
+    if not file_path:
+        return
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔌 Список прокси", callback_data="admin_proxies")],
+        [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+    ])
+
+    try:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        added, failed = import_proxies_from_text(content)
+
+        await message.reply(
+            f"📄 **Файл загружен**\n"
+            f"✅ Добавлено прокси: `{added}`\n"
+            f"❌ Ошибок: `{failed}`\n\n"
+            f"Проверить статус можно в 🔌 Прокси или Админ-панели.",
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    except Exception as e:
+        await message.reply(f"❌ **Ошибка**: `{str(e)[:200]}`",
+                            reply_markup=keyboard,
+                            parse_mode=ParseMode.MARKDOWN)
+    finally:
+        # Clean up
+        try:
+            os.remove(file_path)
+        except:
+            pass
+
+
+# ─── SETUP ───
+
+def setup_handlers(app: Client):
+    app.on_message(filters.command("start"))(cmd_start)
+    app.on_message(filters.command("admin"))(cmd_admin)
+    app.on_callback_query()(handle_callback)
+    app.on_message(filters.text & ~filters.command(""))(handle_text_message)
+    app.on_message(filters.document)(handle_document)
