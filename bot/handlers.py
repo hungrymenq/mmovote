@@ -173,6 +173,15 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     set_setting(f"edit_user_{user_id}", "")
     set_setting(f"alert_{user_id}", "")
 
+    if data.startswith("shoot_acc_"):
+        try:
+            acc_id = int(data.split("_")[-1])
+            await run_screenshot_for_account(client, callback, acc_id)
+        except Exception as e:
+            logger.error(f"Error handling shoot_acc callback: {e}")
+            await callback.answer("Ошибка при обработке скриншота", show_alert=True)
+        return
+
     # Public callbacks (any user)
     if data in ("user_cabinet", "alert_account", "check_vote", "request_screenshot",
                 "back_main", "help", "edit_my_account", "user_add_acc",
@@ -280,20 +289,33 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
 
     # Get latest vote info for each account
     from db.models import get_db
+    from datetime import datetime, timedelta
     conn = get_db()
+    msk_now = datetime.utcnow() + timedelta(hours=3)
+    today_iso = msk_now.strftime("%Y-%m-%d")
+
     for acc in accounts:
         last_vote_row = conn.execute(
             "SELECT * FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1",
             (acc["id"],)
         ).fetchone()
+        
+        is_today = False
+        vote = None
         if last_vote_row:
             vote = dict(last_vote_row)
-            if vote["error"]:
-                text += f"⚠️ **{acc['nickname']}**: ошибка — `{vote['error'][:100]}`\n"
-            elif vote["confirmed"]:
-                text += f"✅ **{acc['nickname']}**: голос подтвержден и засчитан ✅\n"
+            vote_date_str = vote["voted_at"].split("T")[0]
+            is_today = (vote_date_str == today_iso)
+
+        if is_today and vote:
+            if vote["confirmed"]:
+                text += f"✅ **{acc['nickname'] or acc['email']}**: голос засчитан на сегодня\n"
+            elif vote["error"]:
+                text += f"❌ **{acc['nickname'] or acc['email']}**: голос не засчитан ({vote['error']})\n"
             else:
-                text += f"⏳ **{acc['nickname']}**: голос отправлен, ожидает подтверждения...\n"
+                text += f"⏳ **{acc['nickname'] or acc['email']}**: сегодня проголосовал (ожидает проверки)\n"
+        else:
+            text += f"⚪️ **{acc['nickname'] or acc['email']}**: сегодня еще не голосовал\n"
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="user_add_acc"),
@@ -436,16 +458,45 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
 
 
 async def request_user_screenshot(client: Client, callback: CallbackQuery):
-    """Take and send screenshot for verification"""
+    """Show a menu of accounts to choose which one to make a screenshot for"""
     user_id = callback.from_user.id
     accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
 
     if not accounts:
-        await callback.answer("У вас нет аккаунтов", show_alert=True)
+        await callback.answer("У вас нет аккаунтов для скриншота", show_alert=True)
+        return
+
+    text = (
+        "📸 **Создание скриншота**\n\n"
+        "Выберите аккаунт, для которого вы хотите сделать скриншот истории голосов на MMOTOP:"
+    )
+    
+    keyboard = InlineKeyboardMarkup([])
+    for acc in accounts:
+        btn_text = f"👤 {acc['nickname'] or acc['email']}"
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(btn_text, callback_data=f"shoot_acc_{acc['id']}")
+        ])
+    
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def run_screenshot_for_account(client: Client, callback: CallbackQuery, acc_id: int):
+    """Actually login and take screenshot for the specified account ID"""
+    user_id = callback.from_user.id
+    acc = get_account(acc_id)
+    
+    if not acc or acc.get("owner_tg_id") != user_id:
+        await callback.answer("Аккаунт не найден или не принадлежит вам", show_alert=True)
         return
 
     await callback.message.edit_text(
-        "📸 **Создание скриншота...**\n\n"
+        f"📸 **Создание скриншота для {acc['nickname'] or acc['email']}...**\n\n"
         "Бот заходит на сайт и делает скриншот страницы с голосами.\n"
         "Это может занять 20-30 секунд...",
         parse_mode=ParseMode.MARKDOWN
@@ -454,16 +505,15 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
 
     # Take screenshot of the votes page
     try:
+        from engine.voter import VoteEngine
         engine = VoteEngine()
         engine._create_driver(proxy="")  # No proxy for screenshot
 
-        # Login with first account
-        acc = accounts[0]
         login_success = False
         try:
             login_success = engine.login(acc["email"], acc["password"])
         except Exception as lex:
-            logger.error(f"Login attempt threw exception: {lex}")
+            logger.error(f"Login attempt threw exception for screenshot: {lex}")
 
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         
@@ -473,7 +523,7 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
             engine._random_delay(4, 6)
 
             # Take screenshot
-            filename = f"votes_page_{ts}.png"
+            filename = f"votes_page_{acc_id}_{ts}.png"
             filepath = os.path.join("screenshots", filename)
             os.makedirs("screenshots", exist_ok=True)
             engine.driver.save_screenshot(filepath)
@@ -484,7 +534,7 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
             await client.send_photo(
                 user_id,
                 photo=filepath,
-                caption="📸 **Скриншот страницы голосов**",
+                caption=f"📸 **Скриншот страницы голосов для {acc['nickname'] or acc['email']}**",
                 parse_mode=ParseMode.MARKDOWN
             )
 
@@ -497,11 +547,10 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
                 parse_mode=ParseMode.MARKDOWN
             )
         else:
-            # Try to take screenshot of failure page if driver is active
             filepath = ""
             if engine.driver:
                 try:
-                    filename = f"login_failed_{ts}.png"
+                    filename = f"login_failed_{acc_id}_{ts}.png"
                     filepath = os.path.join("screenshots", filename)
                     os.makedirs("screenshots", exist_ok=True)
                     engine.driver.save_screenshot(filepath)
@@ -519,10 +568,10 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
                 )
             
             await callback.message.edit_text(
-                "❌ **Ошибка входа**\n"
+                f"❌ **Ошибка входа для {acc['nickname'] or acc['email']}**\n"
                 "Не удалось войти на сайт. Проверь логин/пароль.",
                 reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("◀ Назад", callback_data="user_cabinet")
+                    InlineKeyboardButton("◀ Назад в кабинет", callback_data="user_cabinet")
                 ]]),
                 parse_mode=ParseMode.MARKDOWN
             )
@@ -531,7 +580,7 @@ async def request_user_screenshot(client: Client, callback: CallbackQuery):
         await callback.message.edit_text(
             f"❌ **Ошибка**: `{str(e)[:200]}`",
             reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("◀ Назад", callback_data="user_cabinet")
+                InlineKeyboardButton("◀ Назад в кабинет", callback_data="user_cabinet")
             ]]),
             parse_mode=ParseMode.MARKDOWN
         )
