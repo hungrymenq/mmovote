@@ -193,9 +193,9 @@ def add_vote(account_id: int, server_id: str, nickname: str,
              screenshot_path: str = "", error: str = "") -> int:
     conn = get_db()
     c = conn.execute(
-        "INSERT INTO votes (account_id, server_id, nickname, screenshot_path, error) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (account_id, server_id, nickname, screenshot_path, error)
+        "INSERT INTO votes (account_id, server_id, nickname, voted_at, screenshot_path, error) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (account_id, server_id, nickname, datetime.now().isoformat(), screenshot_path, error)
     )
     conn.commit()
     return c.lastrowid

@@ -304,8 +304,10 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
         vote = None
         if last_vote_row:
             vote = dict(last_vote_row)
-            vote_date_str = vote["voted_at"].split("T")[0]
-            is_today = (vote_date_str == today_iso)
+            vote_date_str = vote["voted_at"].replace("T", " ").split(" ")[0]
+            utc_now = datetime.utcnow()
+            today_utc = utc_now.strftime("%Y-%m-%d")
+            is_today = (vote_date_str == today_iso) or (vote_date_str == today_utc)
 
         if is_today and vote:
             if vote["confirmed"]:
@@ -358,10 +360,15 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
 
     for acc in accounts:
         try:
-            # Use VoteEngine to actually login and check
             from engine.voter import VoteEngine
             engine = VoteEngine()
             proxy = acc.get("proxy", "")
+            if not proxy and config.USE_PROXY:
+                try:
+                    from utils.proxy import get_working_proxy_for_vote
+                    proxy = get_working_proxy_for_vote() or ""
+                except Exception as pex:
+                    logger.warning(f"Failed to fetch proxy for vote check: {pex}")
             engine._create_driver(proxy=proxy)
 
             if engine.login(acc["email"], acc["password"]):
@@ -507,7 +514,14 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
     try:
         from engine.voter import VoteEngine
         engine = VoteEngine()
-        engine._create_driver(proxy="")  # No proxy for screenshot
+        proxy = acc.get("proxy", "")
+        if not proxy and config.USE_PROXY:
+            try:
+                from utils.proxy import get_working_proxy_for_vote
+                proxy = get_working_proxy_for_vote() or ""
+            except Exception as pex:
+                logger.warning(f"Failed to fetch proxy for screenshot: {pex}")
+        engine._create_driver(proxy=proxy)
 
         login_success = False
         try:
