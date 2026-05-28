@@ -89,27 +89,27 @@ async def notify_admin(client: Client, text: str):
 
 # ─── COMMANDS ───
 
-async def cmd_start(client: Client, message: Message):
-    add_user(message.from_user.id, message.from_user.first_name or "")
-    is_adm = await is_admin_user(message.from_user.id)
+async def cmd_start(client: Client, message: Message, edit: bool = False):
+    user_id = message.from_user.id if message.from_user else message.chat.id
+    first_name = message.from_user.first_name if (message.from_user and message.from_user.first_name) else ""
+    add_user(user_id, first_name)
+    is_adm = await is_admin_user(user_id)
 
     if is_adm:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
             [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
         ])
-        await message.reply(
+        text = (
             "🤖 **MMOVote Bot** — Панель Управления\n\n"
             "🛡️ Роль: `Администратор`\n\n"
-            "Используйте кнопки ниже для управления системой и личными аккаунтами.",
-            reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN
+            "Используйте кнопки ниже для управления системой и личными аккаунтами."
         )
     else:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
         ])
-        await message.reply(
+        text = (
             "🤖 **MMOVote Bot**\n\n"
             "👋 Добро пожаловать! Этот бот автоматизирует ежедневное голосование на **all.mmotop.ru**.\n\n"
             "💬 **Хотите получать халявные голоса каждый день на автомате?**\n"
@@ -118,11 +118,27 @@ async def cmd_start(client: Client, message: Message):
             "2. Перейдите в **Личный кабинет** бота и добавьте этот аккаунт в формате:\n"
             "   `почта:пароль:ЛОГИН_ИЗ_ИГРЫ` (где почта и пароль — от MMOTOP, а логин — ваш ник персонажа в игре для начисления голосов).\n"
             "3. Бот сам будет заходить и голосовать за вашего персонажа каждый день!\n\n"
-            "⚙️ Перейдите в личный кабинет для настройки:",
-            reply_markup=keyboard,
-            parse_mode=ParseMode.MARKDOWN,
-            disable_web_page_preview=True
+            "⚙️ Перейдите в личный кабинет для настройки:"
         )
+
+    if edit:
+        try:
+            await message.edit_text(
+                text,
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN,
+                disable_web_page_preview=True
+            )
+            return
+        except Exception as e:
+            logger.warning(f"Failed to edit start message: {e}")
+
+    await message.reply(
+        text,
+        reply_markup=keyboard,
+        parse_mode=ParseMode.MARKDOWN,
+        disable_web_page_preview=True
+    )
 
 
 async def cmd_admin(client: Client, message: Message):
@@ -475,8 +491,22 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
     """User personal cabinet — shows only their own accounts"""
     user_id = callback.from_user.id
     text, keyboard = await get_user_cabinet_data(user_id)
-    await callback.message.edit_text(text[:4000], reply_markup=keyboard,
-                                      parse_mode=ParseMode.MARKDOWN)
+    
+    is_media = (callback.message.photo is not None or callback.message.document is not None or callback.message.video is not None or callback.message.animation is not None)
+    if is_media:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            logger.warning(f"Failed to delete media message in user_cabinet: {e}")
+        await client.send_message(
+            chat_id=callback.message.chat.id,
+            text=text[:4000],
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        await callback.message.edit_text(text[:4000], reply_markup=keyboard,
+                                          parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 
@@ -1904,7 +1934,15 @@ async def show_help(client: Client, callback: CallbackQuery):
 
 
 async def back_to_main(client: Client, callback: CallbackQuery):
-    await cmd_start(client, callback.message)
+    is_media = (callback.message.photo is not None or callback.message.document is not None or callback.message.video is not None or callback.message.animation is not None)
+    if is_media:
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            logger.warning(f"Failed to delete media message in back_to_main: {e}")
+        await cmd_start(client, callback.message, edit=False)
+    else:
+        await cmd_start(client, callback.message, edit=True)
     await callback.answer()
 
 

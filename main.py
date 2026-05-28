@@ -64,6 +64,132 @@ logging.basicConfig(
 )
 logger = logging.getLogger("mmovote")
 
+# Global reference to client for scheduled notifications
+bot_app = None
+
+
+async def pre_vote_proxy_check():
+    """
+    Mass check all proxies in database 30 minutes before voting.
+    Delete non-working ones, scrape and check new ones until we have enough.
+    """
+    global bot_app
+    logger.info("⏰ Starting scheduled pre-vote proxy check...")
+    
+    from db.models import get_active_accounts, get_db, add_log, get_proxies, delete_proxy, update_proxy_status
+    from utils.proxy import scrape_geonode_proxies, check_proxy, parse_proxy
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from pyrogram.enums import ParseMode
+    
+    conn = get_db()
+    
+    # 1. Determine active accounts count and target working proxies count
+    accounts = get_active_accounts()
+    active_accounts_count = len(accounts)
+    required_proxies = max(active_accounts_count, 5)
+    
+    logger.info(f"Active accounts: {active_accounts_count}. Required working proxies: {required_proxies}")
+    
+    # 2. Check existing proxies in DB in parallel
+    db_proxies = get_proxies()  # returns list of dicts
+    
+    if db_proxies:
+        logger.info(f"Checking {len(db_proxies)} existing proxies in database...")
+        
+        def test_one(p_item):
+            is_ok, ms, ip, proto = check_proxy(p_item["proxy"], timeout=8)
+            return p_item, is_ok, ms
+            
+        with ThreadPoolExecutor(max_workers=min(len(db_proxies), 25)) as executor:
+            futures = {executor.submit(test_one, p): p for p in db_proxies}
+            for future in as_completed(futures):
+                p_item, is_ok, ms = future.result()
+                if is_ok:
+                    update_proxy_status(p_item["id"], "working", ms)
+                else:
+                    logger.info(f"Deleting non-working proxy: {p_item['proxy']}")
+                    delete_proxy(p_item["id"])
+                    
+    # 3. Count working proxies after initial cleanup
+    working_row = conn.execute("SELECT COUNT(*) as c FROM proxies WHERE status='working'").fetchone()
+    working_count = working_row["c"] if working_row else 0
+    logger.info(f"Working proxies after DB check: {working_count}/{required_proxies}")
+    
+    # 4. If not enough working proxies, scrape and check new ones (max 3 loops)
+    scrape_loop = 0
+    while working_count < required_proxies and scrape_loop < 3:
+        scrape_loop += 1
+        logger.info(f"Not enough proxies ({working_count} < {required_proxies}). Scrape attempt {scrape_loop}/3...")
+        
+        scraped = scrape_geonode_proxies()
+        if not scraped:
+            logger.warning("No proxies scraped, breaking scrape loop")
+            break
+            
+        # Insert new proxies as untested
+        new_untested = []
+        for p_str in scraped:
+            parsed = parse_proxy(p_str)
+            if parsed:
+                try:
+                    c = conn.execute(
+                        "INSERT OR IGNORE INTO proxies (proxy, type, status) VALUES (?, ?, 'untested')",
+                        (parsed['str'], parsed['type'])
+                    )
+                    if c.rowcount > 0:
+                        new_untested.append(parsed['str'])
+                except Exception:
+                    pass
+        conn.commit()
+        
+        if not new_untested:
+            logger.info("No unique new proxies scraped in this attempt")
+            continue
+            
+        logger.info(f"Scraped {len(new_untested)} new unique proxies. Testing them...")
+        
+        untested_rows = conn.execute("SELECT id, proxy FROM proxies WHERE status='untested'").fetchall()
+        untested_list = [dict(r) for r in untested_rows]
+        
+        if untested_list:
+            def test_untested(p_item):
+                is_ok, ms, ip, proto = check_proxy(p_item["proxy"], timeout=8)
+                return p_item, is_ok, ms
+                
+            with ThreadPoolExecutor(max_workers=min(len(untested_list), 25)) as executor:
+                futures = {executor.submit(test_untested, p): p for p in untested_list}
+                for future in as_completed(futures):
+                    p_item, is_ok, ms = future.result()
+                    if is_ok:
+                        update_proxy_status(p_item["id"], "working", ms)
+                    else:
+                        delete_proxy(p_item["id"])
+                        
+        # Re-evaluate count of working proxies
+        working_row = conn.execute("SELECT COUNT(*) as c FROM proxies WHERE status='working'").fetchone()
+        working_count = working_row["c"] if working_row else 0
+        logger.info(f"Working proxies after scrape attempt {scrape_loop}: {working_count}/{required_proxies}")
+        
+    add_log(0, "pre_vote_proxy_check_complete",
+            f"Pre-vote proxy check finished: {working_count} working proxies (Required: {required_proxies})")
+            
+    # 5. Send notification to admins
+    notify_text = (
+        f"🔌 **Предварительная проверка прокси завершена**\n\n"
+        f"📊 **Результаты:**\n"
+        f"├ Аккаунтов готово к голосованию: `{active_accounts_count}`\n"
+        f"├ Требуемое количество прокси: `{required_proxies}`\n"
+        f"├ Найдено рабочих прокси в пуле: `{working_count}`\n\n"
+        f"✅ Все нерабочие прокси удалены из базы данных."
+    )
+    
+    if bot_app:
+        for admin_id in config.ADMIN_IDS:
+            try:
+                await bot_app.send_message(admin_id, notify_text, parse_mode=ParseMode.MARKDOWN)
+            except Exception as ex:
+                logger.warning(f"Failed to notify admin {admin_id} about proxies: {ex}")
+
 
 async def scheduled_vote():
     """Daily scheduled voting task"""
@@ -249,9 +375,21 @@ async def start_bot_async():
     app = create_app()
     setup_handlers(app)
     
+    global bot_app
+    bot_app = app
+    
     # Setup scheduler — время МСК (UTC+3)
     msk_tz = pytz.timezone("Europe/Moscow")
     scheduler = AsyncIOScheduler(timezone=msk_tz)
+    
+    # Schedule pre-vote proxy check at 00:30 MSK (30 min before daily voting at 01:00)
+    scheduler.add_job(
+        pre_vote_proxy_check,
+        CronTrigger(hour=0, minute=30, timezone=msk_tz),
+        id="pre_vote_proxy_check",
+        name="Pre-vote proxy check task",
+        replace_existing=True,
+    )
     
     # Schedule daily voting at 01:00 MSK
     scheduler.add_job(
@@ -272,7 +410,7 @@ async def start_bot_async():
     )
     
     scheduler.start()
-    logger.info("✅ Scheduler started (daily voting 01:00 MSK, cleanup 02:00 MSK)")
+    logger.info("✅ Scheduler started (pre-check 00:30 MSK, daily voting 01:00 MSK, cleanup 02:00 MSK)")
     
     # Start bot client
     logger.info("🤖 Bot starting...")
