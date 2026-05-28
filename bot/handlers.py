@@ -160,6 +160,145 @@ async def cmd_admin(client: Client, message: Message):
     await message.reply(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
 
 
+async def cmd_me(client: Client, message: Message):
+    """Show user cabinet via text command /me"""
+    user_id = message.from_user.id
+    add_user(user_id, message.from_user.first_name or "")
+    text, keyboard = await get_user_cabinet_data(user_id)
+    await message.reply(text[:4000], reply_markup=keyboard,
+                        parse_mode=ParseMode.MARKDOWN)
+
+
+async def cmd_link_account(client: Client, message: Message):
+    """Instructions to link account via text command /link_account"""
+    user_id = message.from_user.id
+    add_user(user_id, message.from_user.first_name or "")
+    text = (
+        "➕ **Добавление нового аккаунта MMOTOP**\n\n"
+        "Отправьте мне сообщение в формате:\n"
+        "`почта_mmotop:пароль_mmotop:ЛОГИН_ИЗ_ИГРЫ`\n\n"
+        "**Где:**\n"
+        "• `почта_mmotop` — почта от вашего аккаунта MMOTOP\n"
+        "• `пароль_mmotop` — пароль от вашего аккаунта MMOTOP\n"
+        "• `ЛОГИН_ИЗ_ИГРЫ` — имя вашего персонажа (игровой ник), за которого бот будет голосовать\n\n"
+        "**Пример:**\n"
+        "`saneagordon@gmail.com:mypass123:hungryy`"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ]])
+    await message.reply(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+async def cmd_my_votes(client: Client, message: Message):
+    """Show last 10 votes for user's accounts via text command /my_votes"""
+    user_id = message.from_user.id
+    add_user(user_id, message.from_user.first_name or "")
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await message.reply(
+            "❌ **У вас нет привязанных аккаунтов.**\n"
+            "Сначала добавьте аккаунт в 👤 Личном кабинете.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    from db.models import get_db
+    conn = get_db()
+    acc_ids = [a["id"] for a in accounts]
+    placeholders = ",".join("?" for _ in acc_ids)
+    
+    rows = conn.execute(
+        f"SELECT v.*, a.email, a.nickname FROM votes v "
+        f"JOIN accounts a ON v.account_id = a.id "
+        f"WHERE v.account_id IN ({placeholders}) "
+        f"ORDER BY v.voted_at DESC LIMIT 10",
+        acc_ids
+    ).fetchall()
+
+    text = "📋 **История ваших голосов (последние 10):**\n\n"
+    if not rows:
+        text += "История голосов пуста. Бот еще не совершал голосований для ваших аккаунтов."
+    else:
+        for r in rows:
+            voted_time = r["voted_at"][:16].replace("T", " ")
+            status = "✅ Засчитан" if r["confirmed"] else (f"❌ Ошибка ({r['error'][:30]})" if r["error"] else "⏳ Ожидает проверки")
+            text += (
+                f"👤 `{r['nickname'] or r['email']}`\n"
+                f"   📅 `{voted_time}` — {status}\n\n"
+            )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ]])
+    await message.reply(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+async def cmd_proof(client: Client, message: Message):
+    """Command to get the last vote screenshot for user's accounts"""
+    user_id = message.from_user.id
+    add_user(user_id, message.from_user.first_name or "")
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+    
+    if not accounts:
+        await message.reply(
+            "❌ **У вас нет привязанных аккаунтов.**\n"
+            "Сначала добавьте аккаунт в 👤 Личном кабинете.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    from db.models import get_db
+    import os
+    conn = get_db()
+    acc_ids = [a["id"] for a in accounts]
+    placeholders = ",".join("?" for _ in acc_ids)
+    
+    row = conn.execute(
+        f"SELECT v.*, a.email, a.nickname FROM votes v "
+        f"JOIN accounts a ON v.account_id = a.id "
+        f"WHERE v.account_id IN ({placeholders}) AND v.screenshot_path IS NOT NULL AND v.screenshot_path != '' "
+        f"ORDER BY v.voted_at DESC LIMIT 1",
+        acc_ids
+    ).fetchone()
+    
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ]])
+    
+    if row and row["screenshot_path"] and os.path.exists(row["screenshot_path"]):
+        await client.send_photo(
+            user_id,
+            photo=row["screenshot_path"],
+            caption=(
+                f"📸 **Последний скриншот голосования**\n\n"
+                f"👤 Аккаунт: `{row['email']}`\n"
+                f"🎮 Ник: `{row['nickname']}`\n"
+                f"📅 Дата голосования: `{row['voted_at'][:16].replace('T', ' ')}`"
+            ),
+            reply_markup=keyboard,
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        await message.reply(
+            "📸 **Последний скриншот не найден**\n\n"
+            "Похоже, вы еще не голосовали через бота или скриншоты были удалены.\n"
+            "Вы можете запросить скриншот вручную через Личный кабинет.",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("📸 Сделать скриншот сейчас", callback_data="request_screenshot")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+
+
 # ─── CALLBACKS ───
 
 async def handle_callback(client: Client, callback: CallbackQuery):
@@ -238,13 +377,12 @@ async def handle_callback(client: Client, callback: CallbackQuery):
 
 # ─── USER CABINET ───
 
-async def user_cabinet(client: Client, callback: CallbackQuery):
-    """User personal cabinet — shows only their own accounts"""
-    user_id = callback.from_user.id
+async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Helper to generate text and keyboard for the user cabinet"""
     accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+    is_adm = await is_admin_user(user_id)
 
     text = f"👤 **Личный Кабинет Пользователя**\n\n"
-    is_adm = await is_admin_user(user_id)
 
     if not accounts:
         text += (
@@ -267,10 +405,7 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
             keyboard.inline_keyboard.insert(-1,
                 [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
             )
-        await callback.message.edit_text(text, reply_markup=keyboard,
-                                          parse_mode=ParseMode.MARKDOWN)
-        await callback.answer()
-        return
+        return text, keyboard
 
     from db.models import get_db
     from datetime import datetime, timedelta
@@ -333,9 +468,17 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
             [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
         )
 
+    return text, keyboard
+
+
+async def user_cabinet(client: Client, callback: CallbackQuery):
+    """User personal cabinet — shows only their own accounts"""
+    user_id = callback.from_user.id
+    text, keyboard = await get_user_cabinet_data(user_id)
     await callback.message.edit_text(text[:4000], reply_markup=keyboard,
                                       parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
+
 
 
 def sync_check_user_vote(acc: dict, proxy: str) -> dict:
@@ -590,6 +733,9 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
             user_id,
             photo=res["filepath"],
             caption=f"📸 **Скриншот страницы голосов для {acc['nickname'] or acc['email']}**",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+            ]]),
             parse_mode=ParseMode.MARKDOWN
         )
 
@@ -607,6 +753,9 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
                 user_id,
                 photo=res["filepath"],
                 caption=f"❌ **Ошибка входа**\nНе удалось авторизоваться под {acc['email']}. Посмотрите скриншот экрана ошибки выше.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("◀ Назад в кабинет", callback_data="user_cabinet")
+                ]]),
                 parse_mode=ParseMode.MARKDOWN
             )
         
@@ -818,9 +967,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         await message.reply(
             "❌ **Нужно так:** `НОМЕР:ЧТО:ЗНАЧЕНИЕ`\n"
             "Пример: `1:2:SuperPlayer`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -834,9 +984,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         await message.reply(
             "❌ **Номер должен быть числом.**\n"
             "Пример: `1:2:SuperPlayer`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -845,9 +996,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         await message.reply(
             f"❌ **Неверный номер.** У тебя аккаунтов: `{len(user_accounts)}`\n"
             f"Пример: `1:2:SuperPlayer`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -858,9 +1010,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         await message.reply(
             "❌ **Мало данных.** Напиши что менять и новое значение.\n"
             "Пример: `1:2:SuperPlayer`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -919,9 +1072,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
                     "• `socks5://user:pass@ip:port`\n"
                     "• `ip:port`\n\n"
                     "Если хотите сбросить и использовать бесплатные, введите: `delete`",
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-                    ]]),
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                        [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+                    ]),
                     parse_mode=ParseMode.MARKDOWN
                 )
                 return
@@ -937,9 +1091,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
             "• `3` — всё\n"
             "• `4` — личный прокси\n\n"
             "Пример: `1:2:SuperPlayer` или `1:4:delete`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -948,9 +1103,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         await message.reply(
             "❌ **Нет данных для изменения.**\n"
             "Пример: `1:2:SuperPlayer`",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")
-            ]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("✏️ Попробовать снова", callback_data="edit_my_account")],
+                [InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]
+            ]),
             parse_mode=ParseMode.MARKDOWN
         )
         return
@@ -2009,6 +2165,10 @@ async def handle_document(client: Client, message: Message):
 def setup_handlers(app: Client):
     app.on_message(filters.command("start"))(cmd_start)
     app.on_message(filters.command("admin"))(cmd_admin)
+    app.on_message(filters.command("me"))(cmd_me)
+    app.on_message(filters.command("link_account"))(cmd_link_account)
+    app.on_message(filters.command("my_votes"))(cmd_my_votes)
+    app.on_message(filters.command("proof"))(cmd_proof)
     app.on_callback_query()(handle_callback)
     app.on_message(filters.text & ~filters.command(""))(handle_text_message)
     app.on_message(filters.document)(handle_document)
