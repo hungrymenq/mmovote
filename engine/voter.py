@@ -39,6 +39,7 @@ class VoteEngine:
         self.driver: Optional[Driver] = None
         self.server_url = f"{config.MMOTOP_URL}/servers/{config.SERVER_ID}/votes/new"
         self.login_url = f"{config.MMOTOP_URL}/users/sign_in"
+        self.last_login_error = ""
 
     def _create_driver(self, proxy: str = "") -> Driver:
         """Create a stealth browser instance"""
@@ -290,8 +291,7 @@ class VoteEngine:
                 except:
                     self.driver.switch_to.default_content()
                     continue
-
-            return True  # Turnstile not present = not needed
+                return True  # Turnstile not present = not needed
 
         except Exception as e:
             logger.warning(f"Turnstile handling error (non-critical): {e}")
@@ -299,38 +299,78 @@ class VoteEngine:
 
     def login(self, email: str, password: str) -> bool:
         """Log in to all.mmotop.ru"""
+        self.last_login_error = ""
         try:
             logger.info(f"Logging in: {email}")
             self.driver.get(self.login_url)
             self._random_delay(2, 4)
 
+            # Check for Cloudflare direct block
+            if "Just a moment..." in self.driver.title or "Cloudflare" in self.driver.title:
+                self.last_login_error = "Заблокировано Cloudflare (страница входа не загрузилась)"
+                logger.error(self.last_login_error)
+                return False
+
             # Wait for email field
-            email_field = WebDriverWait(self.driver, 15).until(
-                EC.presence_of_element_located((By.ID, "user_email"))
-            )
+            try:
+                email_field = WebDriverWait(self.driver, 15).until(
+                    EC.presence_of_element_located((By.ID, "user_email"))
+                )
+            except TimeoutException:
+                self.last_login_error = "Таймаут: поле email не найдено (страница не загрузилась/заблокирована)"
+                logger.error(self.last_login_error)
+                return False
+
             email_field.clear()
             self._random_delay(0.5, 1)
             email_field.send_keys(email)
 
             # Password field
-            pass_field = self.driver.find_element(By.ID, "user_password")
+            try:
+                pass_field = self.driver.find_element(By.ID, "user_password")
+            except NoSuchElementException:
+                self.last_login_error = "Поле пароля не найдено"
+                logger.error(self.last_login_error)
+                return False
+
             pass_field.clear()
             self._random_delay(0.5, 1)
             pass_field.send_keys(password)
 
             # Solve Turnstile if present on login page
             self._random_delay(1, 2)
-            self._solve_turnstile()
+            try:
+                self._solve_turnstile()
+            except Exception as te:
+                logger.warning(f"Turnstile error on login (non-critical): {te}")
 
             # Click login button (sign_in)
             self._random_delay(0.5, 1.5)
-            login_btn = self.driver.find_element(By.CSS_SELECTOR, "input[name='sign_in']")
-            self.driver.execute_script("arguments[0].click();", login_btn)
+            try:
+                login_btn = self.driver.find_element(By.CSS_SELECTOR, "input[name='sign_in']")
+                self.driver.execute_script("arguments[0].click();", login_btn)
+            except NoSuchElementException:
+                self.last_login_error = "Кнопка входа не найдена"
+                logger.error(self.last_login_error)
+                return False
+
             self._random_delay(3, 5)
 
             # Check if login succeeded (we should be on a different page)
             if "sign_in" in self.driver.current_url:
-                logger.error("Login failed — still on login page")
+                error_msg = "Вход не удался (остались на странице авторизации)"
+                try:
+                    # Look for alert elements (e.g. incorrect credentials message)
+                    error_elements = self.driver.find_elements(By.CSS_SELECTOR, ".alert, .alert-danger, .flash, .error, .error-messages, .alert-error")
+                    for el in error_elements:
+                        if el.is_displayed() and el.text.strip():
+                            error_msg = f"Ошибка сайта: {el.text.strip()}"
+                            break
+                except Exception as ee:
+                    logger.debug(f"Could not extract login error text: {ee}")
+                
+                self.last_login_error = error_msg
+                logger.error(self.last_login_error)
                 return False
 
             logger.info(f"✅ Login successful: {email}")
@@ -338,6 +378,8 @@ class VoteEngine:
             return True
 
         except Exception as e:
+            error_class = e.__class__.__name__
+            self.last_login_error = f"Ошибка входа ({error_class}): {str(e)[:120]}"
             logger.error(f"Login error for {email}: {e}")
             return False
 
@@ -497,7 +539,7 @@ class VoteEngine:
 
             # Login
             if not self.login(email, password):
-                result["error"] = "Login failed"
+                result["error"] = self.last_login_error or "Login failed"
                 self.close()
                 return result
 

@@ -316,7 +316,7 @@ async def verify_votes():
                 else:
                     logger.warning(f"No history table found for {email}")
             else:
-                logger.warning(f"Login failed for {email}")
+                logger.warning(f"Login failed for {email}: {engine.last_login_error}")
             engine.close()
         except Exception as ex:
             logger.error(f"Error background verifying for {email}: {ex}")

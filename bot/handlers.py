@@ -591,7 +591,7 @@ def sync_check_user_vote(acc: dict) -> dict:
             if not parsed_ok:
                 result["error"] = "не удалось прочитать таблицу истории голосов"
         else:
-            result["error"] = "не удалось войти"
+            result["error"] = engine.last_login_error or "не удалось войти"
         engine.close()
     except Exception as e:
         result["error"] = f"ошибка — `{str(e)[:80]}`"
@@ -658,7 +658,7 @@ def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
                     logger.error(f"Failed to capture login error screenshot: {sex}")
             engine.close()
             result["filepath"] = filepath
-            result["error"] = "Не удалось авторизоваться"
+            result["error"] = engine.last_login_error or "Не удалось авторизоваться"
     except Exception as e:
         result["error"] = str(e)[:150]
         try:
@@ -1727,7 +1727,12 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
         f"🏁 **Голосование завершено!**\n\n"
         f"✅ Успешно: `{successful}`\n"
         f"❌ Ошибок: `{failed}`\n"
-        f"📊 Всего: `{len(voting_results)}`"
+        f"📊 Всего: `{len(voting_results)}`",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        ]),
+        parse_mode=ParseMode.MARKDOWN
     )
 
     # Notify all users with accounts to check their cabinet
