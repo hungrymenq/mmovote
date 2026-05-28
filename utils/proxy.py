@@ -433,7 +433,12 @@ def scrape_gologin_proxies() -> List[str]:
             logger.info(f"GoLogin API: {len(proxies)} proxies found")
     except Exception as e:
         logger.warning(f"GoLogin API scrape error: {e}")
-    return list(set(proxies))
+    
+    unique_proxies = list(set(proxies))
+    if len(unique_proxies) > 200:
+        random.shuffle(unique_proxies)
+        unique_proxies = unique_proxies[:200]
+    return unique_proxies
 
 
 def get_proxy_formats_help() -> str:
