@@ -412,3 +412,62 @@ def get_proxy_formats_help() -> str:
         "Или нажми кнопку «🌍 Спарсить бесплатные» — "
         "бот сам найдет рабочие прокси из открытых источников."
     )
+
+
+def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True) -> Optional[str]:
+    """
+    Resolve a working proxy for an action.
+    Tries the requested_proxy first (if provided).
+    If it fails or is not provided, falls back to other working proxies from the pool.
+    """
+    if not config.USE_PROXY:
+        return ""
+
+    resolved_proxy = requested_proxy.strip() if requested_proxy else ""
+    tried_proxies = set()
+    if resolved_proxy:
+        tried_proxies.add(resolved_proxy)
+
+    for attempt in range(4):
+        if not resolved_proxy or resolved_proxy in tried_proxies:
+            resolved_proxy = get_working_proxy_for_vote()
+            if not resolved_proxy:
+                logger.error("No proxies available in pool")
+                return None
+            if resolved_proxy in tried_proxies:
+                logger.warning("All proxies in pool exhausted during verification")
+                break
+            tried_proxies.add(resolved_proxy)
+
+        logger.info(f"Verifying proxy (attempt {attempt + 1}): {resolved_proxy[:40]}...")
+        
+        if force_check:
+            is_ok, ms, proxy_ip, _proto = check_proxy(resolved_proxy, timeout=8)
+            if is_ok:
+                logger.info(f"✅ Proxy OK: {proxy_ip} ({ms}ms)")
+                try:
+                    from db.models import update_proxy_last_used
+                    update_proxy_last_used(resolved_proxy)
+                except Exception as ex:
+                    logger.warning(f"Failed to update proxy last_used: {ex}")
+                return resolved_proxy
+            else:
+                logger.warning(f"Proxy failed ({resolved_proxy[:40]}), trying next...")
+                try:
+                    from db.models import get_db, update_proxy_status
+                    conn = get_db()
+                    row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
+                    if row:
+                        update_proxy_status(row["id"], "failed")
+                except Exception as ex:
+                    logger.warning(f"Failed to mark proxy as failed in DB: {ex}")
+                resolved_proxy = None
+        else:
+            try:
+                from db.models import update_proxy_last_used
+                update_proxy_last_used(resolved_proxy)
+            except:
+                pass
+            return resolved_proxy
+
+    return resolved_proxy

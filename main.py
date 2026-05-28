@@ -249,18 +249,12 @@ async def verify_votes():
         
         try:
             engine = VoteEngine()
-            if not proxy and config.USE_PROXY:
-                try:
-                    from utils.proxy import get_working_proxy_for_vote
-                    proxy = get_working_proxy_for_vote() or ""
-                except:
-                    pass
-            if proxy:
-                try:
-                    from db.models import update_proxy_last_used
-                    update_proxy_last_used(proxy)
-                except Exception as pex:
-                    logger.warning(f"Failed to update proxy last_used for verify: {pex}")
+            if config.USE_PROXY:
+                from utils.proxy import resolve_and_verify_proxy
+                proxy = resolve_and_verify_proxy(proxy, force_check=True)
+                if not proxy:
+                    logger.warning(f"No working proxies available for verifying {email}, skipping...")
+                    continue
             engine._create_driver(proxy=proxy)
             
             if engine.login(email, password):

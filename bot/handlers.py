@@ -511,15 +511,26 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
 
 
 
-def sync_check_user_vote(acc: dict, proxy: str) -> dict:
+def sync_check_user_vote(acc: dict) -> dict:
     from engine.voter import VoteEngine
     from db.models import get_db
+    from utils.proxy import resolve_and_verify_proxy
     import re
     from datetime import datetime, timedelta
     import config
     
     result = {"success": False, "error": "", "details": ""}
     
+    proxy = ""
+    if config.USE_PROXY:
+        proxy = resolve_and_verify_proxy(acc.get("proxy", ""), force_check=True)
+        # If proxy check failed for custom proxy, try a fallback from the pool
+        if not proxy and acc.get("proxy"):
+            proxy = resolve_and_verify_proxy("", force_check=True)
+        if not proxy:
+            result["error"] = "нет доступных рабочих прокси"
+            return result
+
     engine = VoteEngine()
     try:
         engine._create_driver(proxy=proxy)
@@ -592,12 +603,24 @@ def sync_check_user_vote(acc: dict, proxy: str) -> dict:
     return result
 
 
-def sync_run_screenshot_for_account(acc: dict, proxy: str, acc_id: int) -> dict:
+def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
     from engine.voter import VoteEngine
+    from utils.proxy import resolve_and_verify_proxy
     import os
     from datetime import datetime
     
     result = {"success": False, "filepath": "", "error": "", "login_success": False}
+    
+    proxy = ""
+    if config.USE_PROXY:
+        proxy = resolve_and_verify_proxy(acc.get("proxy", ""), force_check=True)
+        # If proxy check failed for custom proxy, try a fallback from the pool
+        if not proxy and acc.get("proxy"):
+            proxy = resolve_and_verify_proxy("", force_check=True)
+        if not proxy:
+            result["error"] = "нет доступных рабочих прокси"
+            return result
+
     engine = VoteEngine()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     try:
@@ -666,21 +689,7 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
     results = []
 
     for acc in accounts:
-        proxy = acc.get("proxy", "")
-        if not proxy and config.USE_PROXY:
-            try:
-                from utils.proxy import get_working_proxy_for_vote
-                proxy = get_working_proxy_for_vote() or ""
-            except Exception as pex:
-                logger.warning(f"Failed to fetch proxy for vote check: {pex}")
-        if proxy:
-            try:
-                from db.models import update_proxy_last_used
-                update_proxy_last_used(proxy)
-            except Exception as pex:
-                logger.warning(f"Failed to update proxy last_used for check: {pex}")
-                
-        res = await asyncio.to_thread(sync_check_user_vote, acc, proxy)
+        res = await asyncio.to_thread(sync_check_user_vote, acc)
         if res["success"]:
             results.append(res["details"])
         else:
@@ -741,21 +750,7 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
     )
     await callback.answer()
 
-    proxy = acc.get("proxy", "")
-    if not proxy and config.USE_PROXY:
-        try:
-            from utils.proxy import get_working_proxy_for_vote
-            proxy = get_working_proxy_for_vote() or ""
-        except Exception as pex:
-            logger.warning(f"Failed to fetch proxy for screenshot: {pex}")
-    if proxy:
-        try:
-            from db.models import update_proxy_last_used
-            update_proxy_last_used(proxy)
-        except Exception as pex:
-            logger.warning(f"Failed to update proxy last_used for screenshot: {pex}")
-            
-    res = await asyncio.to_thread(sync_run_screenshot_for_account, acc, proxy, acc_id)
+    res = await asyncio.to_thread(sync_run_screenshot_for_account, acc, acc_id)
     
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     if res["success"]:

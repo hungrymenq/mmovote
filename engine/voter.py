@@ -464,49 +464,22 @@ class VoteEngine:
         """
         result = {"success": False, "screenshot": "", "error": ""}
 
-        # Step 0: Resolve and verify proxy (try up to 3)
-        from utils.proxy import check_proxy_http_bin, get_working_proxy_for_vote
+        # Step 0: Resolve and verify proxy
+        from utils.proxy import resolve_and_verify_proxy
 
-        resolved_proxy = proxy if config.USE_PROXY else ""
-        tried_proxies = set()
-
-        if resolved_proxy:
-            tried_proxies.add(resolved_proxy)
-
+        resolved_proxy = ""
         if config.USE_PROXY:
-            for attempt in range(4):  # max 4 attempts (1 initial + 3 retries)
-                if not resolved_proxy or resolved_proxy in tried_proxies:
-                    resolved_proxy = get_working_proxy_for_vote()
-                    if not resolved_proxy:
-                        result["error"] = "No proxies available in pool"
-                        logger.error(result["error"])
-                        return result
-                    if resolved_proxy in tried_proxies:
-                        logger.info(f"All proxies exhausted, last try with {resolved_proxy[:40]}...")
-                        break
-                    tried_proxies.add(resolved_proxy)
-
-                logger.info(f"Proxy attempt {attempt + 1}: {resolved_proxy[:40]}...")
-
-                if force_proxy_check:
-                    is_ok, ms, proxy_ip, _proto = check_proxy_http_bin(resolved_proxy)
-                    if is_ok:
-                        logger.info(f"✅ Proxy OK: {proxy_ip} ({ms}ms)")
-                        break  # proxy works, proceed
-                    else:
-                        logger.warning(f"Proxy failed ({resolved_proxy[:40]}), trying next...")
-                        resolved_proxy = None  # try next proxy
-                        continue
-                else:
-                    break  # no check requested, use as-is
-
+            resolved_proxy = resolve_and_verify_proxy(proxy, force_proxy_check)
+            if not resolved_proxy and proxy:
+                # If custom proxy failed, try fallback
+                resolved_proxy = resolve_and_verify_proxy("", force_check=True)
             if not resolved_proxy:
-                result["error"] = "All proxies failed"
+                result["error"] = "нет доступных рабочих прокси"
                 logger.error(result["error"])
                 return result
         else:
             resolved_proxy = ""
-
+            
         logger.info(f"Using proxy: {resolved_proxy[:40]}")
 
         try:
