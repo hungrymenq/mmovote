@@ -506,6 +506,13 @@ class VoteEngine:
             # Create browser WITH verified proxy
             self._create_driver(proxy=resolved_proxy or "")
 
+            if resolved_proxy:
+                try:
+                    from db.models import update_proxy_last_used
+                    update_proxy_last_used(resolved_proxy)
+                except Exception as e:
+                    logger.warning(f"Failed to update proxy last_used: {e}")
+
             # Login
             if not self.login(email, password):
                 result["error"] = "Login failed"

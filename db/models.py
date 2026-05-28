@@ -70,7 +70,8 @@ def init_db():
             status TEXT DEFAULT 'untested',
             last_checked TIMESTAMP,
             response_time_ms INTEGER DEFAULT 0,
-            assigned_to INTEGER DEFAULT 0
+            assigned_to INTEGER DEFAULT 0,
+            last_used TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS vote_log (
@@ -87,6 +88,13 @@ def init_db():
         );
     """)
     conn.commit()
+
+    # Migration: Add last_used column if it does not exist
+    try:
+        conn.execute("ALTER TABLE proxies ADD COLUMN last_used TIMESTAMP")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
 
 # ─── Account Operations ───
@@ -284,15 +292,38 @@ def get_proxies(status: str = "") -> list[dict]:
 
 
 def get_working_proxy() -> Optional[str]:
-    """Get a proxy that's confirmed working"""
+    """Get a proxy that's confirmed working and hasn't been used recently"""
     conn = get_db()
+    # 1. Prefer working proxies that haven't been used in the last 24 hours
     row = conn.execute("""
         SELECT proxy FROM proxies 
         WHERE status='working' 
-        ORDER BY response_time_ms ASC 
+        AND (last_used IS NULL OR datetime(last_used) < datetime('now', '-24 hours'))
+        ORDER BY last_used ASC NULLS FIRST, response_time_ms ASC
+        LIMIT 1
+    """).fetchone()
+    
+    if row:
+        return row["proxy"]
+        
+    # 2. Fall back to any working proxy sorted by last_used ASC (least recently used)
+    row = conn.execute("""
+        SELECT proxy FROM proxies 
+        WHERE status='working' 
+        ORDER BY last_used ASC NULLS FIRST, response_time_ms ASC
         LIMIT 1
     """).fetchone()
     return row["proxy"] if row else None
+
+
+def update_proxy_last_used(proxy_str: str):
+    """Mark a proxy as used right now"""
+    conn = get_db()
+    conn.execute(
+        "UPDATE proxies SET last_used=? WHERE proxy=?",
+        (datetime.now().isoformat(), proxy_str)
+    )
+    conn.commit()
 
 
 def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):

@@ -347,33 +347,74 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
                 engine.driver.get("https://mmotop.ru/users/votes")
                 await asyncio.sleep(3)
 
-                # Check page source for "голос" or "голоса" indicators
-                page_text = engine.driver.page_source.lower()
-                has_vote_marker = any(w in page_text for w in [
-                    "голос", "ваш голос принят", "спасибо", "vote accepted",
-                    "вы уже голосовали", "проголосовал"
-                ])
+                from db.models import get_db
+                conn = get_db()
+                import re
+                
+                html = engine.driver.page_source
+                tbody_match = re.search(r'<tbody>(.*?)</tbody>', html, re.DOTALL | re.IGNORECASE)
+                parsed_ok = False
 
-                if has_vote_marker:
-                    results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос есть на сайте ✔️")
-                else:
-                    results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: на странице нет отметки о голосе")
+                if tbody_match:
+                    tbody_html = tbody_match.group(1)
+                    rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
+                    if rows:
+                        cells = re.findall(r'<td[^>]*>(.*?)</td>', rows[0], re.DOTALL | re.IGNORECASE)
+                        if len(cells) >= 4:
+                            date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
+                            ip_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
+                            nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
+                            status_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
+                            
+                            logger.info(f"Parsed latest vote for {acc['email']}: Date: {date_str}, IP: {ip_str}, Nick: {nick_str}, Status: {status_str}")
+                            
+                            if "заблокирован" in status_str.lower():
+                                results.append(f"🛑 **{acc['nickname'] or acc['email']}**: голос **заблокирован** на сайте ({status_str})")
+                                # Mark as error/not confirmed in DB
+                                conn.execute(
+                                    "UPDATE votes SET confirmed=0, error=? "
+                                    "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                                    (f"Голос заблокирован: {status_str}", acc["id"], acc["id"])
+                                )
+                                conn.commit()
+                            elif "засчитан" in status_str.lower() or "успешно" in status_str.lower():
+                                results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (IP: {ip_str})")
+                                conn.execute(
+                                    "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                    "WHERE account_id=? AND confirmed=0",
+                                    (datetime.now().isoformat(), acc["id"])
+                                )
+                                conn.commit()
+                            else:
+                                results.append(f"⏳ **{acc['nickname'] or acc['email']}**: статус голоса — `{status_str}`")
+                                conn.execute(
+                                    "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                    "WHERE account_id=? AND confirmed=0",
+                                    (datetime.now().isoformat(), acc["id"])
+                                )
+                                conn.commit()
+                            parsed_ok = True
+
+                if not parsed_ok:
+                    page_text = html.lower()
+                    has_vote_marker = any(w in page_text for w in [
+                        "ваш голос принят", "спасибо", "vote accepted", "вы уже голосовали", "проголосовал"
+                    ])
+                    if has_vote_marker:
+                        results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос есть на сайте ✔️")
+                        conn.execute(
+                            "UPDATE votes SET confirmed=1, confirmed_at=? "
+                            "WHERE account_id=? AND confirmed=0",
+                            (datetime.now().isoformat(), acc["id"])
+                        )
+                        conn.commit()
+                    else:
+                        results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: на странице нет отметки о голосе")
             else:
                 results.append(f"❌ **{acc['nickname'] or acc['email']}**: не удалось войти")
             engine.close()
         except Exception as e:
             results.append(f"❌ **{acc['nickname'] or acc['email']}**: ошибка — `{str(e)[:80]}`")
-
-    # Also save confirmation to DB
-    from db.models import get_db, confirm_vote
-    conn = get_db()
-    for acc in accounts:
-        conn.execute(
-            "UPDATE votes SET confirmed=1, confirmed_at=? "
-            "WHERE account_id=? AND confirmed=0",
-            (datetime.now().isoformat(), acc["id"])
-        )
-    conn.commit()
 
     text = "📋 **Результаты проверки:**\n\n" + "\n".join(results)
     keyboard = InlineKeyboardMarkup([
