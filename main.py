@@ -67,6 +67,7 @@ logger = logging.getLogger("mmovote")
 
 # Global reference to client for scheduled notifications
 bot_app = None
+scheduler = None
 
 
 async def pre_vote_proxy_check():
@@ -421,6 +422,74 @@ def cleanup_old_screenshots():
         logger.error(f"Error during screenshots cleanup: {e}")
 
 
+def reschedule_voting_jobs():
+    """Reschedule the voting tasks based on the current daily_vote_time setting"""
+    global scheduler
+    if not scheduler:
+        logger.warning("Scheduler is not initialized, skipping rescheduling")
+        return False
+
+    from db.models import get_setting
+    from apscheduler.triggers.cron import CronTrigger
+    import pytz
+
+    msk_tz = pytz.timezone("Europe/Moscow")
+    time_str = get_setting("daily_vote_time", "01:00")
+    try:
+        parts = time_str.split(":")
+        vote_hour = int(parts[0])
+        vote_minute = int(parts[1])
+    except Exception as e:
+        logger.error(f"Failed to parse daily_vote_time setting '{time_str}': {e}")
+        vote_hour, vote_minute = 1, 0
+
+    # Calculate pre-vote proxy check time (30 min before)
+    pre_hour = vote_hour
+    pre_minute = vote_minute - 30
+    if pre_minute < 0:
+        pre_minute += 60
+        pre_hour -= 1
+        if pre_hour < 0:
+            pre_hour += 24
+
+    # Calculate screenshot cleanup time (1 hour after)
+    cleanup_hour = (vote_hour + 1) % 24
+    cleanup_minute = vote_minute
+
+    success = True
+    try:
+        scheduler.reschedule_job(
+            "pre_vote_proxy_check",
+            trigger=CronTrigger(hour=pre_hour, minute=pre_minute, timezone=msk_tz)
+        )
+        logger.info(f"Rescheduled pre_vote_proxy_check to {pre_hour:02d}:{pre_minute:02d} MSK")
+    except Exception as e:
+        logger.error(f"Error rescheduling pre_vote_proxy_check: {e}")
+        success = False
+
+    try:
+        scheduler.reschedule_job(
+            "daily_vote",
+            trigger=CronTrigger(hour=vote_hour, minute=vote_minute, timezone=msk_tz)
+        )
+        logger.info(f"Rescheduled daily_vote to {vote_hour:02d}:{vote_minute:02d} MSK")
+    except Exception as e:
+        logger.error(f"Error rescheduling daily_vote: {e}")
+        success = False
+
+    try:
+        scheduler.reschedule_job(
+            "screenshot_cleanup",
+            trigger=CronTrigger(hour=cleanup_hour, minute=cleanup_minute, timezone=msk_tz)
+        )
+        logger.info(f"Rescheduled screenshot_cleanup to {cleanup_hour:02d}:{cleanup_minute:02d} MSK")
+    except Exception as e:
+        logger.error(f"Error rescheduling screenshot_cleanup: {e}")
+        success = False
+
+    return success
+
+
 async def start_bot_async():
     """Start the bot asynchronously and check for updates"""
     # Initialize database
@@ -434,37 +503,58 @@ async def start_bot_async():
     app = create_app()
     setup_handlers(app)
     
-    global bot_app
+    global bot_app, scheduler
     bot_app = app
     
     # Setup scheduler — время МСК (UTC+3)
     msk_tz = pytz.timezone("Europe/Moscow")
     scheduler = AsyncIOScheduler(timezone=msk_tz)
     
-    # Schedule pre-vote proxy check at 00:30 MSK (30 min before daily voting at 01:00)
+    # Load initial times from setting
+    from db.models import get_setting
+    time_str = get_setting("daily_vote_time", "01:00")
+    try:
+        parts = time_str.split(":")
+        vote_hour = int(parts[0])
+        vote_minute = int(parts[1])
+    except Exception:
+        vote_hour, vote_minute = 1, 0
+        
+    pre_hour = vote_hour
+    pre_minute = vote_minute - 30
+    if pre_minute < 0:
+        pre_minute += 60
+        pre_hour -= 1
+        if pre_hour < 0:
+            pre_hour += 24
+            
+    cleanup_hour = (vote_hour + 1) % 24
+    cleanup_minute = vote_minute
+    
+    # Schedule pre-vote proxy check
     scheduler.add_job(
         pre_vote_proxy_check,
-        CronTrigger(hour=0, minute=30, timezone=msk_tz),
+        CronTrigger(hour=pre_hour, minute=pre_minute, timezone=msk_tz),
         id="pre_vote_proxy_check",
         name="Pre-vote proxy check task",
         replace_existing=True,
         misfire_grace_time=1800,  # 30 min grace time
     )
     
-    # Schedule daily voting at 01:00 MSK
+    # Schedule daily voting
     scheduler.add_job(
         scheduled_vote,
-        CronTrigger(hour=1, minute=0, timezone=msk_tz),
+        CronTrigger(hour=vote_hour, minute=vote_minute, timezone=msk_tz),
         id="daily_vote",
         name="Daily vote task",
         replace_existing=True,
         misfire_grace_time=7200,  # 2 hours grace time (highly resilient if bot was restarting/updating)
     )
     
-    # Schedule daily screenshot cleanup at 02:00 MSK
+    # Schedule daily screenshot cleanup
     scheduler.add_job(
         cleanup_old_screenshots,
-        CronTrigger(hour=2, minute=0, timezone=msk_tz),
+        CronTrigger(hour=cleanup_hour, minute=cleanup_minute, timezone=msk_tz),
         id="screenshot_cleanup",
         name="Daily screenshot cleanup task",
         replace_existing=True,
@@ -472,7 +562,7 @@ async def start_bot_async():
     )
     
     scheduler.start()
-    logger.info("✅ Scheduler started (pre-check 00:30 MSK, daily voting 01:00 MSK, cleanup 02:00 MSK)")
+    logger.info(f"✅ Scheduler started (pre-check {pre_hour:02d}:{pre_minute:02d} MSK, daily voting {vote_hour:02d}:{vote_minute:02d} MSK, cleanup {cleanup_hour:02d}:{cleanup_minute:02d} MSK)")
     
     # Start bot client
     logger.info("🤖 Bot starting...")

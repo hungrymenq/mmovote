@@ -325,6 +325,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     set_setting("delete_account_pending", "")
     set_setting("edit_account_pending", "")
     set_setting("assign_proxy_pending", "")
+    set_setting("edit_vote_time_pending", "")
     set_setting(f"edit_user_{user_id}", "")
     set_setting(f"alert_{user_id}", "")
 
@@ -389,6 +390,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "delete_failed_proxies": handle_delete_failed_proxies,
         "delete_all_proxies": handle_delete_all_proxies,
         "reset_accounts_status": handle_reset_accounts_status,
+        "admin_time_settings": show_time_settings,
+        "edit_vote_time": prompt_edit_vote_time,
     }
 
     handler = handlers.get(data)
@@ -1186,6 +1189,8 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
     stats = get_today_stats()
     global voting_in_progress
 
+    vote_time = get_setting("daily_vote_time", "01:00")
+
     text = (
         f"⚡ **Панель Администратора MMOVote**\n\n"
         f"📈 **Статистика системы:**\n"
@@ -1194,7 +1199,8 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
         f"├ ✔️ Подтверждено голосов: `{stats['confirmed']}`\n"
         f"└ ❌ Ошибок сегодня: `{stats['errors']}`\n\n"
         f"⚙️ **Режим работы:**\n"
-        f"└ 🚦 Статус: {'🔴 Идёт голосование...' if voting_in_progress else '🟢 В режиме ожидания'}"
+        f"├ 🚦 Статус: {'🔴 Идёт голосование...' if voting_in_progress else '🟢 В режиме ожидания'}\n"
+        f"└ ⏰ Автоголосование: `{vote_time}` MSK"
     )
 
     keyboard = InlineKeyboardMarkup([
@@ -1206,12 +1212,71 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
          InlineKeyboardButton("📝 Логи", callback_data="show_logs")],
         [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="add_account"),
          InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy")],
-        [InlineKeyboardButton("🔄 Обновить бота", callback_data="update_bot")],
+        [InlineKeyboardButton("⏰ Настройки времени", callback_data="admin_time_settings"),
+         InlineKeyboardButton("🔄 Обновить бота", callback_data="update_bot")],
         [InlineKeyboardButton("◀ Назад в меню", callback_data="back_main")],
     ])
 
     await callback.message.edit_text(text, reply_markup=keyboard,
                                       parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_time_settings(client: Client, callback: CallbackQuery):
+    vote_time_str = get_setting("daily_vote_time", "01:00")
+    try:
+        parts = vote_time_str.split(":")
+        vote_hour = int(parts[0])
+        vote_minute = int(parts[1])
+    except Exception:
+        vote_hour, vote_minute = 1, 0
+
+    pre_hour = vote_hour
+    pre_minute = vote_minute - 30
+    if pre_minute < 0:
+        pre_minute += 60
+        pre_hour -= 1
+        if pre_hour < 0:
+            pre_hour += 24
+
+    cleanup_hour = (vote_hour + 1) % 24
+
+    text = (
+        f"⚙️ **Настройки времени автоголосования**\n\n"
+        f"Вся работа планировщика привязана к **Московскому времени (MSK, UTC+3)**.\n\n"
+        f"⏰ **Текущее расписание:**\n"
+        f"├ 🔍 Проверка прокси: `{pre_hour:02d}:{pre_minute:02d}` MSK\n"
+        f"├ 🗳 Начало голосования: `{vote_hour:02d}:{vote_minute:02d}` MSK\n"
+        f"└ 🧹 Очистка скриншотов: `{cleanup_hour:02d}:{vote_minute:02d}` MSK\n\n"
+        f"Нажмите кнопку ниже, чтобы изменить время начала голосования. "
+        f"Время проверки прокси (за 30 минут до) и очистки (через 1 час после) "
+        f"пересчитаются автоматически."
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Изменить время", callback_data="edit_vote_time")],
+        [InlineKeyboardButton("◀ Назад в админку", callback_data="admin_panel")]
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def prompt_edit_vote_time(client: Client, callback: CallbackQuery):
+    set_setting("edit_vote_time_pending", "1")
+    
+    text = (
+        f"✏️ **Изменение времени автоголосования**\n\n"
+        f"Введите новое время начала голосования в формате `ЧЧ:ММ` (по Московскому времени, 24-часовой формат).\n"
+        f"Пример: `01:30`, `14:00`, `23:45`.\n\n"
+        f"Или вернитесь назад, если передумали."
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("◀ Отмена", callback_data="admin_time_settings")]
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 
@@ -2106,12 +2171,66 @@ async def handle_text_message(client: Client, message: Message):
     text = message.text.strip()
     user_id = message.from_user.id
 
+    # Check if admin is editing vote time
+    if await is_admin_user(user_id):
+        time_pending = get_setting("edit_vote_time_pending", "")
+        if time_pending == "1":
+            set_setting("edit_vote_time_pending", "")
+            
+            import re
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("⚙️ Настройки времени", callback_data="admin_time_settings")],
+                [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+            ])
+            
+            match = re.match(r"^(\d{1,2}):(\d{2})$", text)
+            if not match:
+                await message.reply(
+                    "❌ **Неверный формат времени.** Напишите время в формате `ЧЧ:ММ` (например: `01:30` или `22:00`).",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                return
+                
+            hour = int(match.group(1))
+            minute = int(match.group(2))
+            
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                await message.reply(
+                    "❌ **Неверное значение времени.** Часы должны быть от 0 до 23, минуты от 0 до 59.",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                return
+                
+            formatted_time = f"{hour:02d}:{minute:02d}"
+            set_setting("daily_vote_time", formatted_time)
+            
+            # Reschedule jobs
+            from main import reschedule_voting_jobs
+            success = reschedule_voting_jobs()
+            
+            if success:
+                await message.reply(
+                    f"✅ **Время автоголосования успешно изменено на `{formatted_time}` MSK**\n"
+                    f"Все задачи планировщика успешно перераспределены.",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            else:
+                await message.reply(
+                    f"✅ **Время автоголосования сохранено как `{formatted_time}` MSK**, "
+                    f"но при перепланировании задач произошла ошибка. Расписание обновится после перезапуска бота.",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            return
+
     # Check if user is sending an alert
     alert_status = get_setting(f"alert_{user_id}", "")
     if alert_status == "waiting":
         await handle_alert_message(client, message)
         return
-
     # Check if user is editing their own accounts
     edit_status = get_setting(f"edit_user_{user_id}", "")
     if edit_status == "1":
