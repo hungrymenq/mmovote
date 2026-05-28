@@ -1689,12 +1689,32 @@ async def start_voting(client: Client, callback: CallbackQuery):
     await callback.message.edit_text(
         f"▶ **Запуск голосования...**\n"
         f"Аккаунтов: `{len(accounts)}`\n\n"
+        f"🔍 **Шаг 1 из 2:** Подготовка и проверка прокси-серверов...\n"
+        f"_Пожалуйста, подождите. Бот проверяет текущую базу и сканирует новые прокси (это может занять 1-2 минуты)..._",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    # Run proxy preparation before voting starts
+    try:
+        from main import pre_vote_proxy_check
+        await pre_vote_proxy_check()
+    except Exception as pe:
+        logger.warning(f"Error during manual start proxy check: {pe}")
+
+    if not voting_in_progress:
+        # If the user clicked "Stop" during proxy check
+        return
+
+    await callback.message.edit_text(
+        f"▶ **Запуск голосования...**\n"
+        f"Аккаунтов: `{len(accounts)}`\n\n"
+        f"🚀 **Шаг 2 из 2:** Голосование началось!\n"
         f"Бот будет голосовать по очереди с задержкой "
         f"`{config.VOTE_DELAY_MIN}-{config.VOTE_DELAY_MAX}`с.\n"
         f"Результаты придут в личные кабинеты пользователей.",
         parse_mode=ParseMode.MARKDOWN
     )
-    await callback.answer()
 
     asyncio.create_task(run_voting_async(client, callback.message.chat.id, accounts))
 
