@@ -548,22 +548,6 @@ class VoteEngine:
             logger.info("No active accounts to vote")
             return []
 
-        # Auto-assign proxies to accounts that don't have one
-        if config.USE_PROXY:
-            for account in accounts:
-                if not account.get("proxy"):
-                    proxy = get_working_proxy()
-                    if proxy:
-                        # Assign proxy to account
-                        conn = get_db()
-                        conn.execute("UPDATE accounts SET proxy=? WHERE id=?",
-                                   (proxy, account["id"]))
-                        conn.commit()
-                        account["proxy"] = proxy
-                        logger.info(f"Auto-assigned proxy {proxy} to {account['email']}")
-                    else:
-                        logger.warning(f"No proxy available for {account['email']}")
-
         results = []
         for account in accounts:
             # Add delay between accounts (human-like)

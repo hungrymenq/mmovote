@@ -291,7 +291,7 @@ def get_proxies(status: str = "") -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def get_working_proxy() -> Optional[str]:
+def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
     """Get a proxy that's confirmed working and hasn't been used recently"""
     conn = get_db()
     # 1. Prefer working proxies that haven't been used in the last 24 hours
@@ -305,6 +305,9 @@ def get_working_proxy() -> Optional[str]:
     
     if row:
         return row["proxy"]
+        
+    if strict_24h:
+        return None
         
     # 2. Fall back to any working proxy sorted by last_used ASC (least recently used)
     row = conn.execute("""

@@ -186,8 +186,8 @@ def get_working_proxy_for_vote() -> Optional[str]:
     except Exception as e:
         logger.warning(f"Error during auto-scraping: {e}")
 
-    # First, try existing working proxies
-    proxy = db_get_working()
+    # First, try existing working proxies (strict 24h cooldown)
+    proxy = db_get_working(strict_24h=True)
     if proxy:
         return proxy
 
@@ -204,7 +204,7 @@ def get_working_proxy_for_vote() -> Optional[str]:
             def test_one(p_item):
                 is_ok, ms, ip, proto = check_proxy(p_item["proxy"], timeout=8)
                 return p_item, is_ok, ms, ip, proto
-
+ 
             working_found = None
             with ThreadPoolExecutor(max_workers=chunk_size) as executor:
                 futures = {executor.submit(test_one, p): p for p in chunk}
@@ -262,7 +262,9 @@ def get_working_proxy_for_vote() -> Optional[str]:
             logger.info(f"Found working proxy in failed re-checks: {p_item['proxy']} ({ms}ms)")
             return p_item["proxy"]
 
-    return None
+    # Last resort fallback: reuse least recently used working proxy
+    logger.warning("No unused proxies in the last 24 hours! Reusing least recently used proxy.")
+    return db_get_working(strict_24h=False)
 
 
 def assign_proxy_to_account(account_id: int, proxy_str: str) -> bool:

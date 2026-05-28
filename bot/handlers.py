@@ -368,6 +368,12 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
                     proxy = get_working_proxy_for_vote() or ""
                 except Exception as pex:
                     logger.warning(f"Failed to fetch proxy for vote check: {pex}")
+            if proxy:
+                try:
+                    from db.models import update_proxy_last_used
+                    update_proxy_last_used(proxy)
+                except Exception as pex:
+                    logger.warning(f"Failed to update proxy last_used for check: {pex}")
             engine._create_driver(proxy=proxy)
 
             if engine.login(acc["email"], acc["password"]):
@@ -507,6 +513,12 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
                 proxy = get_working_proxy_for_vote() or ""
             except Exception as pex:
                 logger.warning(f"Failed to fetch proxy for screenshot: {pex}")
+        if proxy:
+            try:
+                from db.models import update_proxy_last_used
+                update_proxy_last_used(proxy)
+            except Exception as pex:
+                logger.warning(f"Failed to update proxy last_used for screenshot: {pex}")
         engine._create_driver(proxy=proxy)
 
         login_success = False
