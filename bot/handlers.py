@@ -366,34 +366,62 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
                             nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
                             status_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
                             
-                            logger.info(f"Parsed latest vote for {acc['email']}: Date: {date_str}, IP: {ip_str}, Nick: {nick_str}, Status: {status_str}")
+                            # Get today's Moscow Date
+                            from datetime import datetime, timedelta
+                            msk_now = datetime.utcnow() + timedelta(hours=3)
+                            today_msk_str = msk_now.strftime("%d.%m.%Y")
                             
-                            if "заблокирован" in status_str.lower():
-                                results.append(f"🛑 **{acc['nickname'] or acc['email']}**: голос **заблокирован** на сайте ({status_str})")
-                                # Mark as error/not confirmed in DB
+                            logger.info(f"Parsed latest vote for {acc['email']}: Date: {date_str}, IP: {ip_str}, Nick: {nick_str}, Status: {status_str} (Looking for MSK: {today_msk_str})")
+                            
+                            if today_msk_str in date_str:
+                                if "заблокирован" in status_str.lower():
+                                    results.append(f"🛑 **{acc['nickname'] or acc['email']}**: голос **заблокирован** на сайте ({status_str})")
+                                    # Mark as error/not confirmed in DB
+                                    conn.execute(
+                                        "UPDATE votes SET confirmed=0, error=? "
+                                        "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                                        (f"Голос заблокирован: {status_str}", acc["id"], acc["id"])
+                                    )
+                                    conn.commit()
+                                elif "засчитан" in status_str.lower() or "успешно" in status_str.lower():
+                                    results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (IP: {ip_str})")
+                                    conn.execute(
+                                        "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                        "WHERE account_id=? AND confirmed=0",
+                                        (datetime.now().isoformat(), acc["id"])
+                                    )
+                                    conn.commit()
+                                else:
+                                    results.append(f"⏳ **{acc['nickname'] or acc['email']}**: статус голоса — `{status_str}`")
+                                    conn.execute(
+                                        "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                        "WHERE account_id=? AND confirmed=0",
+                                        (datetime.now().isoformat(), acc["id"])
+                                    )
+                                    conn.commit()
+                            else:
+                                # First row is not from today's Moscow date
+                                results.append(f"❌ **{acc['nickname'] or acc['email']}**: голоса за сегодня ({today_msk_str}) нет в истории на сайте")
                                 conn.execute(
                                     "UPDATE votes SET confirmed=0, error=? "
                                     "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
-                                    (f"Голос заблокирован: {status_str}", acc["id"], acc["id"])
-                                )
-                                conn.commit()
-                            elif "засчитан" in status_str.lower() or "успешно" in status_str.lower():
-                                results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (IP: {ip_str})")
-                                conn.execute(
-                                    "UPDATE votes SET confirmed=1, confirmed_at=? "
-                                    "WHERE account_id=? AND confirmed=0",
-                                    (datetime.now().isoformat(), acc["id"])
-                                )
-                                conn.commit()
-                            else:
-                                results.append(f"⏳ **{acc['nickname'] or acc['email']}**: статус голоса — `{status_str}`")
-                                conn.execute(
-                                    "UPDATE votes SET confirmed=1, confirmed_at=? "
-                                    "WHERE account_id=? AND confirmed=0",
-                                    (datetime.now().isoformat(), acc["id"])
+                                    ("Голоса нет в истории за сегодня", acc["id"], acc["id"])
                                 )
                                 conn.commit()
                             parsed_ok = True
+                    else:
+                        # Empty history table
+                        from datetime import datetime, timedelta
+                        msk_now = datetime.utcnow() + timedelta(hours=3)
+                        today_msk_str = msk_now.strftime("%d.%m.%Y")
+                        results.append(f"❌ **{acc['nickname'] or acc['email']}**: история голосов пуста (нет голоса за {today_msk_str})")
+                        conn.execute(
+                            "UPDATE votes SET confirmed=0, error=? "
+                            "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                            ("История голосов пуста", acc["id"], acc["id"])
+                        )
+                        conn.commit()
+                        parsed_ok = True
 
                 if not parsed_ok:
                     page_text = html.lower()
