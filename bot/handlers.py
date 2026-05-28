@@ -392,6 +392,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "reset_accounts_status": handle_reset_accounts_status,
         "admin_time_settings": show_time_settings,
         "edit_vote_time": prompt_edit_vote_time,
+        "restart_bot": restart_bot,
     }
 
     handler = handlers.get(data)
@@ -1254,7 +1255,8 @@ async def show_time_settings(client: Client, callback: CallbackQuery):
     )
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✏️ Изменить время", callback_data="edit_vote_time")],
+        [InlineKeyboardButton("✏️ Изменить время", callback_data="edit_vote_time"),
+         InlineKeyboardButton("♻️ Перезапустить бота", callback_data="restart_bot")],
         [InlineKeyboardButton("◀ Назад в админку", callback_data="admin_panel")]
     ])
 
@@ -2127,6 +2129,39 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
         await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
 
 
+async def restart_bot(client: Client, callback: CallbackQuery):
+    """Directly restart the bot by calling restart.sh without pulling from git"""
+    await callback.message.edit_text("♻️ **Перезапуск бота...**", parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+    
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    
+    # Save restart information so the bot can edit the message on startup
+    import json
+    try:
+        restart_info_path = os.path.join(project_root, "restart_info.json")
+        with open(restart_info_path, "w") as rf:
+            json.dump({
+                "chat_id": callback.message.chat.id,
+                "message_id": callback.message.id
+            }, rf)
+    except Exception as rex:
+        logger.error(f"Failed to write restart_info: {rex}")
+
+    # Make restart script executable
+    restart_script = os.path.join(project_root, "restart.sh")
+    subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
+    
+    # Fork restart process
+    subprocess.Popen(
+        ["bash", restart_script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        cwd=project_root
+    )
+    os._exit(0)
+
+
 # ─── HELP AND NAV ───
 
 async def show_help(client: Client, callback: CallbackQuery):
@@ -2207,8 +2242,17 @@ async def handle_text_message(client: Client, message: Message):
             set_setting("daily_vote_time", formatted_time)
             
             # Reschedule jobs
-            from main import reschedule_voting_jobs
-            success = reschedule_voting_jobs()
+            success = False
+            try:
+                import sys
+                main_mod = sys.modules.get('__main__')
+                if main_mod and hasattr(main_mod, 'reschedule_voting_jobs'):
+                    success = main_mod.reschedule_voting_jobs()
+                else:
+                    from main import reschedule_voting_jobs
+                    success = reschedule_voting_jobs()
+            except Exception as e:
+                logger.error(f"Error calling reschedule: {e}")
             
             if success:
                 await message.reply(
@@ -2218,10 +2262,15 @@ async def handle_text_message(client: Client, message: Message):
                     parse_mode=ParseMode.MARKDOWN
                 )
             else:
+                err_keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("♻️ Перезапустить бота", callback_data="restart_bot")],
+                    [InlineKeyboardButton("⚙️ Настройки времени", callback_data="admin_time_settings")],
+                    [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+                ])
                 await message.reply(
                     f"✅ **Время автоголосования сохранено как `{formatted_time}` MSK**, "
                     f"но при перепланировании задач произошла ошибка. Расписание обновится после перезапуска бота.",
-                    reply_markup=keyboard,
+                    reply_markup=err_keyboard,
                     parse_mode=ParseMode.MARKDOWN
                 )
             return

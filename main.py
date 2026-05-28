@@ -426,6 +426,13 @@ def reschedule_voting_jobs():
     """Reschedule the voting tasks based on the current daily_vote_time setting"""
     global scheduler
     if not scheduler:
+        import sys
+        main_mod = sys.modules.get('__main__')
+        if main_mod and hasattr(main_mod, 'scheduler') and main_mod.scheduler:
+            scheduler = main_mod.scheduler
+            logger.info("Borrowed active scheduler from __main__ module")
+
+    if not scheduler:
         logger.warning("Scheduler is not initialized, skipping rescheduling")
         return False
 
