@@ -77,7 +77,7 @@ async def pre_vote_proxy_check():
     logger.info("⏰ Starting scheduled pre-vote proxy check...")
     
     from db.models import get_active_accounts, get_db, add_log, get_proxies, delete_proxy, update_proxy_status
-    from utils.proxy import scrape_geonode_proxies, check_proxy, parse_proxy
+    from utils.proxy import scrape_geonode_proxies, scrape_gologin_proxies, check_proxy, parse_proxy
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from pyrogram.enums import ParseMode
     
@@ -121,7 +121,7 @@ async def pre_vote_proxy_check():
         scrape_loop += 1
         logger.info(f"Not enough proxies ({working_count} < {required_proxies}). Scrape attempt {scrape_loop}/3...")
         
-        scraped = scrape_geonode_proxies()
+        scraped = scrape_geonode_proxies() + scrape_gologin_proxies()
         if not scraped:
             logger.warning("No proxies scraped, breaking scrape loop")
             break
