@@ -246,7 +246,7 @@ async def scheduled_vote():
                 logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
     
     engine = VoteEngine()
-    results = engine.run_all_active()
+    results = await asyncio.to_thread(engine.run_all_active)
     
     successful = sum(1 for r in results if r["success"])
     failed = len(results) - successful

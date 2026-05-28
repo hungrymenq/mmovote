@@ -155,7 +155,10 @@ class VoteEngine:
             try:
                 if attempt > 0:
                     logger.info(f"Retrying QapTcha solution (attempt {attempt + 1}/3)...")
-                    self.driver.refresh()
+                    try:
+                        self.driver.execute_script("location.reload(true);")
+                    except:
+                        self.driver.refresh()
                     self._random_delay(3, 5)
 
                 # Wait for slider to be present
