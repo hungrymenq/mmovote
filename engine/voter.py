@@ -504,61 +504,153 @@ class VoteEngine:
         - Tries up to 3 different proxies if the first fails
         - Logs in, votes, logs out
         """
+        max_attempts = 3 if config.USE_PROXY else 1
+        current_proxy = proxy
+        tried_proxies = set()
+        
         result = {"success": False, "screenshot": "", "error": ""}
 
-        # Step 0: Resolve and verify proxy
         from utils.proxy import resolve_and_verify_proxy
+        from db.models import update_proxy_status
 
-        resolved_proxy = ""
-        if config.USE_PROXY:
-            resolved_proxy = resolve_and_verify_proxy(proxy, force_proxy_check)
-            if not resolved_proxy and proxy:
-                # If custom proxy failed, try fallback
-                resolved_proxy = resolve_and_verify_proxy("", force_check=True)
-            if not resolved_proxy:
-                result["error"] = "нет доступных рабочих прокси"
-                logger.error(result["error"])
-                return result
-        else:
+        for attempt in range(max_attempts):
             resolved_proxy = ""
-            
-        logger.info(f"Using proxy: {resolved_proxy[:40]}")
+            if config.USE_PROXY:
+                # Determine proxy to check
+                if current_proxy and current_proxy not in tried_proxies:
+                    resolved_proxy = resolve_and_verify_proxy(current_proxy, force_proxy_check)
+                    tried_proxies.add(current_proxy)
+                    if not resolved_proxy:
+                        # Fallback to any working proxy if assigned fails
+                        resolved_proxy = resolve_and_verify_proxy("", force_check=True)
+                else:
+                    resolved_proxy = resolve_and_verify_proxy("", force_check=True)
 
-        try:
-            logger.info(f"=== Starting vote for {email} ===")
+                # Ensure we don't try same proxy again
+                if resolved_proxy and resolved_proxy in tried_proxies:
+                    for _ in range(5):
+                        resolved_proxy = resolve_and_verify_proxy("", force_check=True)
+                        if not resolved_proxy or resolved_proxy not in tried_proxies:
+                            break
 
-            # Create browser WITH verified proxy
-            self._create_driver(proxy=resolved_proxy or "")
+                if resolved_proxy:
+                    tried_proxies.add(resolved_proxy)
+                else:
+                    # No more working proxies available in database
+                    if attempt == 0:
+                        result["error"] = "нет доступных рабочих прокси"
+                        logger.error(result["error"])
+                        return result
+                    else:
+                        break
+            else:
+                resolved_proxy = ""
 
-            if resolved_proxy:
-                try:
-                    from db.models import update_proxy_last_used
-                    update_proxy_last_used(resolved_proxy)
-                except Exception as e:
-                    logger.warning(f"Failed to update proxy last_used: {e}")
+            logger.info(f"Using proxy (attempt {attempt + 1}/{max_attempts}): {resolved_proxy[:40] if resolved_proxy else 'direct'}")
 
-            # Login
-            if not self.login(email, password):
-                result["error"] = self.last_login_error or "Login failed"
+            try:
+                logger.info(f"=== Starting vote attempt {attempt + 1} for {email} ===")
+
+                # Create browser WITH verified proxy
+                self._create_driver(proxy=resolved_proxy or "")
+
+                if resolved_proxy:
+                    try:
+                        from db.models import update_proxy_last_used
+                        update_proxy_last_used(resolved_proxy)
+                    except Exception as e:
+                        logger.warning(f"Failed to update proxy last_used: {e}")
+
+                # Login
+                if not self.login(email, password):
+                    login_err = self.last_login_error or "Login failed"
+                    self.close()
+
+                    # Check for explicit wrong credentials or ban messages
+                    lower_err = login_err.lower()
+                    is_cred_error = (
+                        "неверн" in lower_err 
+                        or "неправиль" in lower_err 
+                        or "забанен" in lower_err 
+                        or "banned" in lower_err
+                        or "аккаунт заблокирован" in lower_err
+                        or "пользователь заблокирован" in lower_err
+                    )
+
+                    if is_cred_error:
+                        result["error"] = login_err
+                        logger.error(f"Credentials/Account error, aborting retries: {login_err}")
+                        return result
+
+                    # Otherwise mark proxy as failed
+                    if resolved_proxy:
+                        try:
+                            from db.models import get_db
+                            conn = get_db()
+                            row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
+                            if row:
+                                update_proxy_status(row["id"], "failed")
+                                logger.info(f"Marked proxy as failed: {resolved_proxy[:40]}")
+                        except Exception as db_err:
+                            logger.warning(f"Failed to mark proxy failed: {db_err}")
+
+                    logger.warning(f"Attempt {attempt + 1} failed: {login_err}. Retrying...")
+                    result["error"] = login_err
+                    continue
+
+                # Vote (no screenshot by default)
+                vote_res = self.vote(nickname, take_screenshot=take_screenshot)
+                if not vote_res["success"]:
+                    vote_err = vote_res.get("error", "Vote failed")
+                    self.logout()
+                    self.close()
+
+                    # Mark proxy as failed
+                    if resolved_proxy:
+                        try:
+                            from db.models import get_db
+                            conn = get_db()
+                            row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
+                            if row:
+                                update_proxy_status(row["id"], "failed")
+                                logger.info(f"Marked proxy as failed after vote fail: {resolved_proxy[:40]}")
+                        except Exception as db_err:
+                            logger.warning(f"Failed to mark proxy failed: {db_err}")
+
+                    logger.warning(f"Attempt {attempt + 1} vote failed: {vote_err}. Retrying...")
+                    result["error"] = vote_err
+                    continue
+
+                # Success!
+                result = vote_res
+                self.logout()
                 self.close()
+                logger.info(f"=== Finished {email}: success=True ===")
                 return result
 
-            # Vote (no screenshot by default)
-            result = self.vote(nickname, take_screenshot=take_screenshot)
+            except Exception as e:
+                run_err = f"Run error: {str(e)[:200]}"
+                logger.error(run_err)
+                self.close()
 
-            # Logout
-            self.logout()
+                # Mark proxy as failed
+                if resolved_proxy:
+                    try:
+                        from db.models import get_db
+                        conn = get_db()
+                        row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
+                        if row:
+                            update_proxy_status(row["id"], "failed")
+                            logger.info(f"Marked proxy as failed after exception: {resolved_proxy[:40]}")
+                    except Exception as db_err:
+                        logger.warning(f"Failed to mark proxy failed: {db_err}")
 
-            # Close
-            self.close()
+                result["error"] = run_err
+                if attempt == max_attempts - 1:
+                    return result
 
-            logger.info(f"=== Finished {email}: success={result['success']} ===")
-            return result
-
-        except Exception as e:
-            result["error"] = f"Run error: {str(e)[:200]}"
-            self.close()
-            return result
+                logger.warning(f"Attempt {attempt + 1} threw exception. Retrying...")
+                continue
 
     def run_all_active(self) -> list[dict]:
         """
