@@ -48,7 +48,7 @@ def parse_proxy(proxy_str: str) -> Optional[dict]:
     """Parse proxy string into components"""
     proxy_str = proxy_str.strip()
     # GoLogin free proxy format check (e.g. "Соединенные Штаты Америки 35ms socks5 elite 64.188.77.221:1080")
-    gologin_match = re.search(r'\b(socks5|socks4|http|https)\s+\w+\s+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+)\b', proxy_str, re.IGNORECASE)
+    gologin_match = re.search(r'\b(socks5|socks4|http|https)\s+(?:\w+\s+)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+)\b', proxy_str, re.IGNORECASE)
     if gologin_match:
         proto = gologin_match.group(1).lower()
         addr = gologin_match.group(2)

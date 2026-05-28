@@ -1005,11 +1005,11 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         )
         return
 
-    parts = text.strip().split(":", 3)  # max 4 parts
+    parts_temp = text.strip().split(":", 2)  # max 3 parts: index, field, value
     user_accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
 
     try:
-        num = int(parts[0].strip())
+        num = int(parts_temp[0].strip())
     except ValueError:
         await message.reply(
             "❌ **Номер должен быть числом.**\n"
@@ -1036,7 +1036,7 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
 
     acc = user_accounts[num - 1]
 
-    if len(parts) < 3:
+    if len(parts_temp) < 3:
         await message.reply(
             "❌ **Мало данных.** Напиши что менять и новое значение.\n"
             "Пример: `1:2:SuperPlayer`",
@@ -1048,9 +1048,16 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         )
         return
 
-    field = parts[1].strip().lower()
-    new_value = parts[2].strip()
-    new_value2 = parts[3].strip() if len(parts) > 3 else ""
+    field = parts_temp[1].strip().lower()
+    remainder = parts_temp[2].strip()
+    
+    if field in ("3", "всё", "все", "both", "all"):
+        subparts = remainder.split(":", 1)
+        new_value = subparts[0].strip() if len(subparts) > 0 else ""
+        new_value2 = subparts[1].strip() if len(subparts) > 1 else ""
+    else:
+        new_value = remainder
+        new_value2 = ""
 
     conn = get_db()
     updates = []
@@ -1078,14 +1085,18 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
             changed.append("ник")
         if not new_value and not new_value2:
             # Try parsing as password:nick format
-            if len(parts) > 2 and parts[2].strip():
-                updates.append("password=?")
-                values.append(parts[2].strip())
-                changed.append("пароль")
-            if len(parts) > 3 and parts[3].strip():
-                updates.append("nickname=?")
-                values.append(parts[3].strip())
-                changed.append("ник")
+            if len(parts_temp) > 2 and parts_temp[2].strip():
+                subparts_temp = parts_temp[2].split(":", 1)
+                p_val = subparts_temp[0].strip() if len(subparts_temp) > 0 else ""
+                n_val = subparts_temp[1].strip() if len(subparts_temp) > 1 else ""
+                if p_val:
+                    updates.append("password=?")
+                    values.append(p_val)
+                    changed.append("пароль")
+                if n_val:
+                    updates.append("nickname=?")
+                    values.append(n_val)
+                    changed.append("ник")
     elif field in ("4", "прокси", "proxy"):
         if new_value.strip().lower() in ("delete", "none", "clear", "сброс", "удалить"):
             updates.append("proxy=?")
@@ -2134,6 +2145,8 @@ async def handle_text_message(client: Client, message: Message):
         or (":" in single_line and "@" not in single_line
             and single_line.count(":") == 1 and " " not in single_line
             and parse_proxy(single_line) is not None)
+        # GoLogin single line check
+        or (parse_proxy(single_line) is not None and any(p in single_line.lower() for p in ["socks5", "socks4", "http", "https"]))
         # Multi-line: all lines look like proxies
         or (len(lines) > 1 and all(
             ":" in l and "@" not in l and not l.startswith("/")
