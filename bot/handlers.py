@@ -175,7 +175,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
 
     # Public callbacks (any user)
     if data in ("user_cabinet", "alert_account", "check_vote", "request_screenshot",
-                "back_main", "help", "edit_my_account"):
+                "back_main", "help", "edit_my_account", "user_add_acc",
+                "user_proxy_menu", "user_del_acc"):
         handlers = {
             "user_cabinet": user_cabinet,
             "alert_account": alert_account_prompt,
@@ -184,6 +185,9 @@ async def handle_callback(client: Client, callback: CallbackQuery):
             "back_main": back_to_main,
             "help": show_help,
             "edit_my_account": prompt_edit_my_account,
+            "user_add_acc": prompt_user_add_account,
+            "user_proxy_menu": prompt_user_proxy_menu,
+            "user_del_acc": prompt_user_delete_account,
         }
         handler = handlers.get(data)
         if handler:
@@ -292,11 +296,14 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
                 text += f"⏳ **{acc['nickname']}**: голос отправлен, ожидает подтверждения...\n"
 
     keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="user_add_acc"),
+         InlineKeyboardButton("✏️ Изменить данные", callback_data="edit_my_account")],
+        [InlineKeyboardButton("⚙️ Личный прокси", callback_data="user_proxy_menu"),
+         InlineKeyboardButton("❌ Удалить аккаунт", callback_data="user_del_acc")],
         [InlineKeyboardButton("🔄 Проверить голоса", callback_data="check_vote"),
          InlineKeyboardButton("📸 Скриншот", callback_data="request_screenshot")],
-        [InlineKeyboardButton("✏️ Редактировать данные", callback_data="edit_my_account"),
-         InlineKeyboardButton("⚠️ Отправить алерт", callback_data="alert_account")],
-        [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        [InlineKeyboardButton("⚠️ Отправить алерт", callback_data="alert_account"),
+         InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
     ])
     if is_adm:
         keyboard.inline_keyboard.insert(-1,
@@ -545,6 +552,89 @@ async def handle_alert_message(client: Client, message: Message):
         ]]),
         parse_mode=ParseMode.MARKDOWN
     )
+
+
+# ─── USER CABINET INTERACTIONS ───
+
+async def prompt_user_add_account(client: Client, callback: CallbackQuery):
+    """Prompt user to add a new account"""
+    user_id = callback.from_user.id
+    text = (
+        "➕ **Добавление нового аккаунта MMOTOP**\n\n"
+        "Отправьте мне сообщение в формате:\n"
+        "`почта_mmotop:пароль_mmotop:ЛОГИН_ИЗ_ИГРЫ`\n\n"
+        "**Где:**\n"
+        "• `почта_mmotop` — почта от вашего аккаунта MMOTOP\n"
+        "• `пароль_mmotop` — пароль от вашего аккаунта MMOTOP\n"
+        "• `ЛОГИН_ИЗ_ИГРЫ` — имя вашего персонажа (игровой ник), за которого бот будет голосовать\n\n"
+        "**Пример:**\n"
+        "`saneagordon@gmail.com:mypass123:hungryy`"
+    )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def prompt_user_proxy_menu(client: Client, callback: CallbackQuery):
+    """Prompt user to set proxy for their accounts"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет аккаунтов для настройки прокси", show_alert=True)
+        return
+
+    text = "⚙️ **Настройка личных прокси**\n\n"
+    text += "Вы можете привязать свой прокси к каждому аккаунту.\n\n"
+    text += "**Ваши аккаунты:**\n"
+    for i, acc in enumerate(accounts, 1):
+        pr = acc.get("proxy") or "бесплатные прокси бота"
+        text += f"`{i}.` {acc['email']} (Ник: `{acc['nickname']}`) — прокси: `{pr}`\n"
+
+    text += (
+        "\n**Чтобы привязать/изменить прокси, отправьте сообщение:**\n"
+        "`НОМЕР:4:прокси`\n"
+        "*(Например: `1:4:socks5://user:pass@12.34.56.78:1080`)*\n\n"
+        "**Чтобы сбросить прокси и использовать бесплатные, отправьте:**\n"
+        "`НОМЕР:4:delete`\n"
+        "*(Например: `1:4:delete`)*"
+    )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def prompt_user_delete_account(client: Client, callback: CallbackQuery):
+    """Prompt user to delete one of their accounts"""
+    user_id = callback.from_user.id
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+
+    if not accounts:
+        await callback.answer("У вас нет привязанных аккаунтов", show_alert=True)
+        return
+
+    text = "❌ **Удаление аккаунта**\n\n"
+    text += "Внимание! Это действие удалит ваш аккаунт из бота навсегда.\n\n"
+    text += "**Ваши аккаунты:**\n"
+    for i, acc in enumerate(accounts, 1):
+        text += f"`{i}.` {acc['email']} (Ник: `{acc['nickname']}`)\n"
+
+    text += (
+        "\nОтправьте в ответ номер аккаунта, который вы хотите удалить.\n"
+        "**Пример:** `1` (удалит первый аккаунт в списке)."
+    )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Отмена", callback_data="user_cabinet")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+    set_setting(f"delete_user_{user_id}", "1")
 
 
 # ─── USER EDIT OWN ACCOUNT ───
@@ -1553,6 +1643,46 @@ async def handle_text_message(client: Client, message: Message):
         else:
             set_setting(f"edit_user_{user_id}", "")
             await handle_user_edit_account(client, message, user_id, text)
+            return
+
+    # Check if user is deleting their own account
+    del_status = get_setting(f"delete_user_{user_id}", "")
+    if del_status == "1":
+        set_setting(f"delete_user_{user_id}", "")
+        # If it looks like adding a new account (contains @ and :), bypass delete and clear state
+        if "@" in text and ":" in text:
+            # Fall through to account addition
+            pass
+        else:
+            try:
+                num = int(text.strip())
+                user_accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+                if 1 <= num <= len(user_accounts):
+                    acc = user_accounts[num - 1]
+                    delete_account(acc["id"])
+                    await message.reply(
+                        f"🗑 **Ваш аккаунт успешно удален**\n`{acc['email']}`",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+                        ]]),
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                else:
+                    await message.reply(
+                        "❌ **Неверный номер.** У вас нет аккаунта под таким номером.",
+                        reply_markup=InlineKeyboardMarkup([[
+                            InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+                        ]]),
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+            except ValueError:
+                await message.reply(
+                    "❌ **Номер должен быть числом.** Напишите просто число, например `1`.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")
+                    ]]),
+                    parse_mode=ParseMode.MARKDOWN
+                )
             return
 
     # Check if admin is deleting an account
