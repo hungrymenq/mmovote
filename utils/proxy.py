@@ -150,6 +150,42 @@ def import_proxies_from_text(text: str) -> tuple:
 
 def get_working_proxy_for_vote() -> Optional[str]:
     """Get a verified working proxy, or try to find one"""
+    from db.models import get_db
+    from datetime import datetime, timedelta
+    conn = get_db()
+
+    # 1. Clean up old failed proxies (older than 24 hours) to prevent database bloat
+    try:
+        one_day_ago = (datetime.now() - timedelta(days=1)).isoformat()
+        conn.execute("DELETE FROM proxies WHERE status='failed' AND last_checked < ?", (one_day_ago,))
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Error cleaning up old failed proxies: {e}")
+
+    # 2. Check if the active proxy pool is running low (< 10 working or untested proxies)
+    try:
+        active_count = conn.execute("SELECT COUNT(*) FROM proxies WHERE status IN ('untested', 'working')").fetchone()[0]
+        if active_count < 10:
+            logger.info(f"Active proxy count ({active_count}) is low! Automatically scraping new ones...")
+            scraped = scrape_geonode_proxies()
+            if scraped:
+                added = 0
+                for p_str in scraped:
+                    parsed = parse_proxy(p_str)
+                    if parsed:
+                        try:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO proxies (proxy, type, status) VALUES (?, ?, ?)",
+                                (parsed['str'], parsed['type'], 'untested')
+                            )
+                            added += 1
+                        except Exception:
+                            pass
+                conn.commit()
+                logger.info(f"Auto-scrape completed: added {added} new proxies.")
+    except Exception as e:
+        logger.warning(f"Error during auto-scraping: {e}")
+
     # First, try existing working proxies
     proxy = db_get_working()
     if proxy:
