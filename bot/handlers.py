@@ -338,6 +338,141 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
     await callback.answer()
 
 
+def sync_check_user_vote(acc: dict, proxy: str) -> dict:
+    from engine.voter import VoteEngine
+    from db.models import get_db
+    import re
+    from datetime import datetime, timedelta
+    import config
+    
+    result = {"success": False, "error": "", "details": ""}
+    
+    engine = VoteEngine()
+    try:
+        engine._create_driver(proxy=proxy)
+        if engine.login(acc["email"], acc["password"]):
+            engine.driver.get("https://mmotop.ru/users/votes")
+            engine._random_delay(3, 5)
+            
+            html = engine.driver.page_source
+            tbody_match = re.search(r'<tbody>(.*?)</tbody>', html, re.DOTALL | re.IGNORECASE)
+            parsed_ok = False
+            
+            conn = get_db()
+            
+            if tbody_match:
+                tbody_html = tbody_match.group(1)
+                rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
+                if rows:
+                    cells = re.findall(r'<td[^>]*>(.*?)</td>', rows[0], re.DOTALL | re.IGNORECASE)
+                    if len(cells) >= 4:
+                        date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
+                        server_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
+                        nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
+                        type_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
+                        
+                        msk_now = datetime.utcnow() + timedelta(hours=3)
+                        today_msk_str = msk_now.strftime("%d-%m-%Y")
+                        
+                        if today_msk_str in date_str:
+                            result["success"] = True
+                            result["details"] = f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (Ник в игре: `{nick_str}`)"
+                            conn.execute(
+                                "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                "WHERE account_id=? AND confirmed=0",
+                                (datetime.now().isoformat(), acc["id"])
+                            )
+                            conn.commit()
+                        else:
+                            result["error"] = f"голоса за сегодня ({today_msk_str}) нет в истории на сайте"
+                            conn.execute(
+                                "UPDATE votes SET confirmed=0, error=? "
+                                "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                                ("Голоса нет в истории за сегодня", acc["id"], acc["id"])
+                            )
+                            conn.commit()
+                        parsed_ok = True
+                else:
+                    msk_now = datetime.utcnow() + timedelta(hours=3)
+                    today_msk_str = msk_now.strftime("%d-%m-%Y")
+                    result["error"] = f"история голосов пуста (нет голоса за {today_msk_str})"
+                    conn.execute(
+                        "UPDATE votes SET confirmed=0, error=? "
+                        "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                        ("История голосов пуста", acc["id"], acc["id"])
+                    )
+                    conn.commit()
+                    parsed_ok = True
+                    
+            if not parsed_ok:
+                result["error"] = "не удалось прочитать таблицу истории голосов"
+        else:
+            result["error"] = "не удалось войти"
+        engine.close()
+    except Exception as e:
+        result["error"] = f"ошибка — `{str(e)[:80]}`"
+        try:
+            engine.close()
+        except:
+            pass
+            
+    return result
+
+
+def sync_run_screenshot_for_account(acc: dict, proxy: str, acc_id: int) -> dict:
+    from engine.voter import VoteEngine
+    import os
+    from datetime import datetime
+    
+    result = {"success": False, "filepath": "", "error": "", "login_success": False}
+    engine = VoteEngine()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    try:
+        engine._create_driver(proxy=proxy)
+        login_success = False
+        try:
+            login_success = engine.login(acc["email"], acc["password"])
+        except Exception as lex:
+            logger.error(f"Login attempt threw exception for screenshot: {lex}")
+            
+        result["login_success"] = login_success
+        
+        if login_success:
+            engine.driver.get("https://mmotop.ru/users/votes")
+            engine._random_delay(4, 6)
+            
+            filename = f"votes_page_{acc_id}_{ts}.png"
+            filepath = os.path.join("screenshots", filename)
+            os.makedirs("screenshots", exist_ok=True)
+            engine.driver.save_screenshot(filepath)
+            engine.logout()
+            engine.close()
+            
+            result["success"] = True
+            result["filepath"] = filepath
+        else:
+            filepath = ""
+            if engine.driver:
+                try:
+                    filename = f"login_failed_{acc_id}_{ts}.png"
+                    filepath = os.path.join("screenshots", filename)
+                    os.makedirs("screenshots", exist_ok=True)
+                    engine.driver.save_screenshot(filepath)
+                except Exception as sex:
+                    logger.error(f"Failed to capture login error screenshot: {sex}")
+            engine.close()
+            result["filepath"] = filepath
+            result["error"] = "Не удалось авторизоваться"
+    except Exception as e:
+        result["error"] = str(e)[:150]
+        try:
+            engine.close()
+        except:
+            pass
+            
+    return result
+
+
 async def check_user_vote(client: Client, callback: CallbackQuery):
     """Check vote status on mmotop.ru/users/votes for user's accounts"""
     user_id = callback.from_user.id
@@ -358,94 +493,25 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
     results = []
 
     for acc in accounts:
-        try:
-            from engine.voter import VoteEngine
-            engine = VoteEngine()
-            proxy = acc.get("proxy", "")
-            if not proxy and config.USE_PROXY:
-                try:
-                    from utils.proxy import get_working_proxy_for_vote
-                    proxy = get_working_proxy_for_vote() or ""
-                except Exception as pex:
-                    logger.warning(f"Failed to fetch proxy for vote check: {pex}")
-            if proxy:
-                try:
-                    from db.models import update_proxy_last_used
-                    update_proxy_last_used(proxy)
-                except Exception as pex:
-                    logger.warning(f"Failed to update proxy last_used for check: {pex}")
-            engine._create_driver(proxy=proxy)
-
-            if engine.login(acc["email"], acc["password"]):
-                # Navigate to votes page to check
-                engine.driver.get("https://mmotop.ru/users/votes")
-                await asyncio.sleep(3)
-
-                from db.models import get_db
-                conn = get_db()
-                import re
+        proxy = acc.get("proxy", "")
+        if not proxy and config.USE_PROXY:
+            try:
+                from utils.proxy import get_working_proxy_for_vote
+                proxy = get_working_proxy_for_vote() or ""
+            except Exception as pex:
+                logger.warning(f"Failed to fetch proxy for vote check: {pex}")
+        if proxy:
+            try:
+                from db.models import update_proxy_last_used
+                update_proxy_last_used(proxy)
+            except Exception as pex:
+                logger.warning(f"Failed to update proxy last_used for check: {pex}")
                 
-                html = engine.driver.page_source
-                tbody_match = re.search(r'<tbody>(.*?)</tbody>', html, re.DOTALL | re.IGNORECASE)
-                parsed_ok = False
-
-                if tbody_match:
-                    tbody_html = tbody_match.group(1)
-                    rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
-                    if rows:
-                        cells = re.findall(r'<td[^>]*>(.*?)</td>', rows[0], re.DOTALL | re.IGNORECASE)
-                        if len(cells) >= 4:
-                            date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
-                            server_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
-                            nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
-                            type_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
-                            
-                            # Get today's Moscow Date (format: DD-MM-YYYY)
-                            from datetime import datetime, timedelta
-                            msk_now = datetime.utcnow() + timedelta(hours=3)
-                            today_msk_str = msk_now.strftime("%d-%m-%Y")
-                            
-                            logger.info(f"Parsed latest vote for {acc['email']}: Date: {date_str}, Nick: {nick_str} (Looking for MSK: {today_msk_str})")
-                            
-                            if today_msk_str in date_str:
-                                results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (Ник в игре: `{nick_str}`)")
-                                conn.execute(
-                                    "UPDATE votes SET confirmed=1, confirmed_at=? "
-                                    "WHERE account_id=? AND confirmed=0",
-                                    (datetime.now().isoformat(), acc["id"])
-                                )
-                                conn.commit()
-                            else:
-                                # First row is not from today's Moscow date
-                                results.append(f"❌ **{acc['nickname'] or acc['email']}**: голоса за сегодня ({today_msk_str}) нет в истории на сайте")
-                                conn.execute(
-                                    "UPDATE votes SET confirmed=0, error=? "
-                                    "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
-                                    ("Голоса нет в истории за сегодня", acc["id"], acc["id"])
-                                )
-                                conn.commit()
-                            parsed_ok = True
-                    else:
-                        # Empty history table
-                        from datetime import datetime, timedelta
-                        msk_now = datetime.utcnow() + timedelta(hours=3)
-                        today_msk_str = msk_now.strftime("%d-%m-%Y")
-                        results.append(f"❌ **{acc['nickname'] or acc['email']}**: история голосов пуста (нет голоса за {today_msk_str})")
-                        conn.execute(
-                            "UPDATE votes SET confirmed=0, error=? "
-                            "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
-                            ("История голосов пуста", acc["id"], acc["id"])
-                        )
-                        conn.commit()
-                        parsed_ok = True
-
-                if not parsed_ok:
-                    results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: не удалось прочитать таблицу истории голосов")
-            else:
-                results.append(f"❌ **{acc['nickname'] or acc['email']}**: не удалось войти")
-            engine.close()
-        except Exception as e:
-            results.append(f"❌ **{acc['nickname'] or acc['email']}**: ошибка — `{str(e)[:80]}`")
+        res = await asyncio.to_thread(sync_check_user_vote, acc, proxy)
+        if res["success"]:
+            results.append(res["details"])
+        else:
+            results.append(f"❌ **{acc['nickname'] or acc['email']}**: {res['error']}")
 
     text = "📋 **Результаты проверки:**\n\n" + "\n".join(results)
     keyboard = InlineKeyboardMarkup([
@@ -502,95 +568,51 @@ async def run_screenshot_for_account(client: Client, callback: CallbackQuery, ac
     )
     await callback.answer()
 
-    # Take screenshot of the votes page
-    try:
-        from engine.voter import VoteEngine
-        engine = VoteEngine()
-        proxy = acc.get("proxy", "")
-        if not proxy and config.USE_PROXY:
-            try:
-                from utils.proxy import get_working_proxy_for_vote
-                proxy = get_working_proxy_for_vote() or ""
-            except Exception as pex:
-                logger.warning(f"Failed to fetch proxy for screenshot: {pex}")
-        if proxy:
-            try:
-                from db.models import update_proxy_last_used
-                update_proxy_last_used(proxy)
-            except Exception as pex:
-                logger.warning(f"Failed to update proxy last_used for screenshot: {pex}")
-        engine._create_driver(proxy=proxy)
-
-        login_success = False
+    proxy = acc.get("proxy", "")
+    if not proxy and config.USE_PROXY:
         try:
-            login_success = engine.login(acc["email"], acc["password"])
-        except Exception as lex:
-            logger.error(f"Login attempt threw exception for screenshot: {lex}")
+            from utils.proxy import get_working_proxy_for_vote
+            proxy = get_working_proxy_for_vote() or ""
+        except Exception as pex:
+            logger.warning(f"Failed to fetch proxy for screenshot: {pex}")
+    if proxy:
+        try:
+            from db.models import update_proxy_last_used
+            update_proxy_last_used(proxy)
+        except Exception as pex:
+            logger.warning(f"Failed to update proxy last_used for screenshot: {pex}")
+            
+    res = await asyncio.to_thread(sync_run_screenshot_for_account, acc, proxy, acc_id)
+    
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    if res["success"]:
+        await client.send_photo(
+            user_id,
+            photo=res["filepath"],
+            caption=f"📸 **Скриншот страницы голосов для {acc['nickname'] or acc['email']}**",
+            parse_mode=ParseMode.MARKDOWN
+        )
 
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        
-        if login_success:
-            # Navigate to votes page
-            engine.driver.get("https://mmotop.ru/users/votes")
-            engine._random_delay(4, 6)
-
-            # Take screenshot
-            filename = f"votes_page_{acc_id}_{ts}.png"
-            filepath = os.path.join("screenshots", filename)
-            os.makedirs("screenshots", exist_ok=True)
-            engine.driver.save_screenshot(filepath)
-            engine.logout()
-            engine.close()
-
-            # Send to user
+        await callback.message.edit_text(
+            "✅ **Скриншот отправлен!**\n"
+            "Проверь, отображаются ли твои голоса.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
+            ]]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+    else:
+        if res["filepath"] and os.path.exists(res["filepath"]):
             await client.send_photo(
                 user_id,
-                photo=filepath,
-                caption=f"📸 **Скриншот страницы голосов для {acc['nickname'] or acc['email']}**",
+                photo=res["filepath"],
+                caption=f"❌ **Ошибка входа**\nНе удалось авторизоваться под {acc['email']}. Посмотрите скриншот экрана ошибки выше.",
                 parse_mode=ParseMode.MARKDOWN
             )
-
-            await callback.message.edit_text(
-                "✅ **Скриншот отправлен!**\n"
-                "Проверь, отображаются ли твои голоса.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
-                ]]),
-                parse_mode=ParseMode.MARKDOWN
-            )
-        else:
-            filepath = ""
-            if engine.driver:
-                try:
-                    filename = f"login_failed_{acc_id}_{ts}.png"
-                    filepath = os.path.join("screenshots", filename)
-                    os.makedirs("screenshots", exist_ok=True)
-                    engine.driver.save_screenshot(filepath)
-                except Exception as sex:
-                    logger.error(f"Failed to capture login error screenshot: {sex}")
-            
-            engine.close()
-            
-            if filepath and os.path.exists(filepath):
-                await client.send_photo(
-                    user_id,
-                    photo=filepath,
-                    caption=f"❌ **Ошибка входа**\nНе удалось авторизоваться под {acc['email']}. Посмотрите скриншот экрана ошибки выше.",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            
-            await callback.message.edit_text(
-                f"❌ **Ошибка входа для {acc['nickname'] or acc['email']}**\n"
-                "Не удалось войти на сайт. Проверь логин/пароль.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("◀ Назад в кабинет", callback_data="user_cabinet")
-                ]]),
-                parse_mode=ParseMode.MARKDOWN
-            )
-    except Exception as e:
-        logger.error(f"Screenshot error: {e}")
+        
         await callback.message.edit_text(
-            f"❌ **Ошибка**: `{str(e)[:200]}`",
+            f"❌ **Ошибка входа для {acc['nickname'] or acc['email']}**\n"
+            f"Не удалось войти на сайт. Проверь логин/пароль. Причина: {res['error']}",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("◀ Назад в кабинет", callback_data="user_cabinet")
             ]]),
@@ -1450,12 +1472,13 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
         )
 
         # Run vote without screenshot (default)
-        result = engine.run_account(
+        result = await asyncio.to_thread(
+            engine.run_account,
             email=account["email"],
             password=account["password"],
             nickname=account.get("nickname", ""),
             proxy=account.get("proxy", ""),
-            take_screenshot=False,
+            take_screenshot=False
         )
 
         if result["success"]:

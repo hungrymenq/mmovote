@@ -92,7 +92,11 @@ class VoteEngine:
                 from selenium.webdriver.chrome.service import Service
 
                 termux_chrome = "/data/data/com.termux/files/usr/bin/chromium"
+                termux_chrome_alt = "/data/data/com.termux/files/usr/bin/chromium-browser"
                 termux_driver = "/data/data/com.termux/files/usr/bin/chromedriver"
+                
+                if not os.path.exists(termux_chrome) and os.path.exists(termux_chrome_alt):
+                    termux_chrome = termux_chrome_alt
 
                 chrome_options = Options()
                 if config.HEADLESS:
@@ -143,70 +147,75 @@ class VoteEngine:
 
     def _solve_qaptcha(self) -> bool:
         """
-        Solve the QapTcha jQuery UI slider.
+        Solve the QapTcha jQuery UI slider with up to 3 retries.
         QapTcha is a simple jQuery slider — just drag it to the right.
         """
-        try:
-            # Wait for slider to be present
-            wait = WebDriverWait(self.driver, 15)
-            slider = wait.until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, ".Slider"))
-            )
-            logger.info("QapTcha slider found, solving...")
-
-            # Get slider dimensions
-            slider_width = slider.size["width"]
-            slider_x = slider.location["x"]
-
-            # Get the bgSlider container width
-            bg_slider = self.driver.find_element(By.CSS_SELECTOR, ".bgSlider")
-            bg_width = bg_slider.size["width"]
-
-            # Calculate distance to slide
-            distance = bg_width - slider_width - 5  # small offset
-
-            # Perform drag with human-like motion
-            actions = ActionChains(self.driver, duration=random.randint(500, 1500))
-            actions.click_and_hold(slider).perform()
-            self._random_delay(0.2, 0.5)
-
-            # Move in steps (human-like)
-            steps = random.randint(5, 12)
-            step_size = distance / steps
-            for i in range(steps):
-                offset = step_size + random.uniform(-3, 3)
-                actions.move_by_offset(offset, random.uniform(-2, 2)).perform()
-                time.sleep(random.uniform(0.05, 0.15))
-
-            # Final adjustment
-            actions.move_by_offset(random.uniform(1, 5), 0).perform()
-            time.sleep(random.uniform(0.1, 0.3))
-            actions.release().perform()
-
-            # Wait for QapTcha to unlock (hidden field gets populated)
-            time.sleep(1)
-
-            # Check if slider succeeded — QapTcha adds a hidden input with value
+        for attempt in range(3):
             try:
-                hidden = self.driver.find_element(By.CSS_SELECTOR,
-                    ".QapTcha input[type='hidden']")
-                if hidden.get_attribute("value"):
-                    logger.info("✅ QapTcha slider solved!")
-                    self._random_delay(0.5, 1.5)
-                    return True
-            except:
-                pass
+                if attempt > 0:
+                    logger.info(f"Retrying QapTcha solution (attempt {attempt + 1}/3)...")
+                    self.driver.refresh()
+                    self._random_delay(3, 5)
 
-            # Alternative check: slider element not visible or class changed
-            logger.warning("QapTcha might not have solved, continuing anyway...")
-            return True
+                # Wait for slider to be present
+                wait = WebDriverWait(self.driver, 15)
+                slider = wait.until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, ".Slider"))
+                )
+                logger.info("QapTcha slider found, solving...")
 
-        except TimeoutException:
-            logger.error("QapTcha slider not found on page")
-            return False
-        except Exception as e:
-            logger.error(f"QapTcha error: {e}")
-            return False
+                # Get slider dimensions
+                slider_width = slider.size["width"]
+                slider_x = slider.location["x"]
+
+                # Get the bgSlider container width
+                bg_slider = self.driver.find_element(By.CSS_SELECTOR, ".bgSlider")
+                bg_width = bg_slider.size["width"]
+
+                # Calculate distance to slide
+                distance = bg_width - slider_width - 5  # small offset
+
+                # Perform drag with human-like motion
+                actions = ActionChains(self.driver, duration=random.randint(500, 1500))
+                actions.click_and_hold(slider).perform()
+                self._random_delay(0.2, 0.5)
+
+                # Move in steps (human-like)
+                steps = random.randint(5, 12)
+                step_size = distance / steps
+                for i in range(steps):
+                    offset = step_size + random.uniform(-3, 3)
+                    actions.move_by_offset(offset, random.uniform(-2, 2)).perform()
+                    time.sleep(random.uniform(0.05, 0.15))
+
+                # Final adjustment
+                actions.move_by_offset(random.uniform(1, 5), 0).perform()
+                time.sleep(random.uniform(0.1, 0.3))
+                actions.release().perform()
+
+                # Wait for QapTcha to unlock (hidden field gets populated)
+                time.sleep(1.5)
+
+                # Check if slider succeeded — QapTcha adds a hidden input with value
+                try:
+                    hidden = self.driver.find_element(By.CSS_SELECTOR,
+                        ".QapTcha input[type='hidden']")
+                    val = hidden.get_attribute("value")
+                    if val and len(val) > 0:
+                        logger.info("✅ QapTcha slider solved!")
+                        self._random_delay(0.5, 1.5)
+                        return True
+                except:
+                    pass
+
+                logger.warning(f"QapTcha slider did not activate on attempt {attempt + 1}")
+            except TimeoutException:
+                logger.error(f"QapTcha slider not found on page (attempt {attempt + 1}/3)")
+            except Exception as e:
+                logger.error(f"QapTcha error (attempt {attempt + 1}/3): {e}")
+
+        logger.error("❌ QapTcha slider failed all 3 attempts")
+        return False
 
     def _solve_turnstile(self) -> bool:
         """

@@ -204,11 +204,46 @@ async def verify_votes():
     conn.commit()
 
 
+def cleanup_old_screenshots():
+    """Delete screenshots older than 7 days"""
+    try:
+        folder = "screenshots"
+        if not os.path.exists(folder):
+            return
+        
+        now = time.time()
+        # 7 days in seconds
+        cutoff = now - (7 * 86400)
+        
+        deleted_count = 0
+        for filename in os.listdir(folder):
+            filepath = os.path.join(folder, filename)
+            if not os.path.isfile(filepath):
+                continue
+            
+            # Check modification time
+            mtime = os.path.getmtime(filepath)
+            if mtime < cutoff:
+                try:
+                    os.remove(filepath)
+                    deleted_count += 1
+                except Exception as ex:
+                    logger.warning(f"Failed to delete old screenshot {filename}: {ex}")
+                    
+        if deleted_count > 0:
+            logger.info(f"🧹 Cleaned up {deleted_count} screenshots older than 7 days")
+    except Exception as e:
+        logger.error(f"Error during screenshots cleanup: {e}")
+
+
 async def start_bot_async():
     """Start the bot asynchronously and check for updates"""
     # Initialize database
     init_db()
     logger.info("✅ Database initialized")
+    
+    # Run immediate screenshot cleanup on startup
+    cleanup_old_screenshots()
     
     # Create bot app
     app = create_app()
@@ -227,8 +262,17 @@ async def start_bot_async():
         replace_existing=True,
     )
     
+    # Schedule daily screenshot cleanup at 02:00 MSK
+    scheduler.add_job(
+        cleanup_old_screenshots,
+        CronTrigger(hour=2, minute=0, timezone=msk_tz),
+        id="screenshot_cleanup",
+        name="Daily screenshot cleanup task",
+        replace_existing=True,
+    )
+    
     scheduler.start()
-    logger.info("✅ Scheduler started (daily 01:00 MSK)")
+    logger.info("✅ Scheduler started (daily voting 01:00 MSK, cleanup 02:00 MSK)")
     
     # Start bot client
     logger.info("🤖 Bot starting...")
