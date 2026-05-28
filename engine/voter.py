@@ -406,28 +406,70 @@ class VoteEngine:
 
             # Step 2: Fill nickname
             try:
-                nick_field = WebDriverWait(self.driver, 10).until(
-                    EC.presence_of_element_located((By.ID, "charname"))
-                )
-                input_field = nick_field.find_element(By.TAG_NAME, "input")
-                input_field.clear()
+                input_field = None
+                
+                # Try multiple selectors to find the input field
+                selectors = [
+                    (By.CSS_SELECTOR, "#charname input"),
+                    (By.CSS_SELECTOR, "input#charname"),
+                    (By.CSS_SELECTOR, "input[name*='charname']"),
+                    (By.CSS_SELECTOR, "input[name^='vote[']"),
+                    (By.ID, "charname")
+                ]
+                
+                for by, sel in selectors:
+                    try:
+                        element = WebDriverWait(self.driver, 5).until(
+                            EC.presence_of_element_located((by, sel))
+                        )
+                        if element.tag_name == "input":
+                            input_field = element
+                            break
+                        else:
+                            try:
+                                input_field = element.find_element(By.TAG_NAME, "input")
+                                break
+                            except:
+                                pass
+                    except:
+                        continue
+                        
+                if not input_field:
+                    raise Exception("Nickname input field not found using any selectors")
+                
+                # Scroll element to center of viewport
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", input_field)
                 self._random_delay(0.5, 1)
-                input_field.send_keys(nickname)
-                logger.info(f"✅ Nickname entered: {nickname}")
+                
+                # Try to wait until it's clickable
+                try:
+                    WebDriverWait(self.driver, 5).until(EC.element_to_be_clickable(input_field))
+                except:
+                    logger.warning("Input field not clickable according to EC, will try forcing interaction")
+                
+                # Clear and send keys
+                try:
+                    input_field.clear()
+                    self._random_delay(0.2, 0.5)
+                    input_field.send_keys(nickname)
+                    logger.info(f"✅ Nickname entered via send_keys: {nickname}")
+                except Exception as ske:
+                    logger.warning(f"Failed to enter nickname via send_keys ({ske}), trying JavaScript fallback")
+                    # JavaScript fallback that triggers input and change events
+                    self.driver.execute_script("""
+                        var el = arguments[0];
+                        var val = arguments[1];
+                        el.value = val;
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    """, input_field, nickname)
+                    logger.info(f"✅ Nickname entered via JavaScript fallback: {nickname}")
+                    
                 self._random_delay(0.5, 1.5)
             except Exception as e:
-                # Try alternative: direct input by ID pattern
-                try:
-                    input_field = self.driver.find_element(
-                        By.CSS_SELECTOR, "input[name^='vote[']"
-                    )
-                    input_field.clear()
-                    self._random_delay(0.5, 1)
-                    input_field.send_keys(nickname)
-                except:
-                    result["error"] = f"Could not fill nickname: {e}"
-                    logger.error(result["error"])
-                    return result
+                result["error"] = f"Could not fill nickname: {e}"
+                logger.error(result["error"])
+                return result
 
             # Step 3: Solve Turnstile if present
             self._random_delay(1, 2)

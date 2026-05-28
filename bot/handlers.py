@@ -36,6 +36,21 @@ from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update
 
 logger = logging.getLogger("mmovote.bot")
 
+# Patch CallbackQuery.answer to globally prevent crashes if queries expire or are already answered
+try:
+    from pyrogram.errors import QueryIdInvalid
+    _original_callback_answer = CallbackQuery.answer
+    async def _safe_callback_answer(self, *args, **kwargs):
+        try:
+            return await _original_callback_answer(self, *args, **kwargs)
+        except QueryIdInvalid:
+            pass  # Query already answered or expired
+        except Exception as e:
+            logger.warning(f"Failed to answer callback query: {e}")
+    CallbackQuery.answer = _safe_callback_answer
+except Exception as patch_err:
+    logger.error(f"Failed to patch CallbackQuery.answer: {patch_err}")
+
 voting_in_progress = False
 voting_results = []
 
