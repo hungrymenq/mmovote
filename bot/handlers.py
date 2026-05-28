@@ -375,6 +375,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "stop_voting": stop_voting,
         "weekly_report": show_weekly_report,
         "show_logs": show_logs,
+        "show_db_logs": show_db_logs,
+        "show_file_logs": show_file_logs,
         "add_account": prompt_add_account,
         "add_proxy": prompt_add_proxy,
         "prompt_scrape_sources": prompt_scrape_sources,
@@ -1883,8 +1885,22 @@ async def show_weekly_report(client: Client, callback: CallbackQuery):
 
 
 async def show_logs(client: Client, callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 Логи базы данных", callback_data="show_db_logs")],
+        [InlineKeyboardButton("📄 Системный файл логов", callback_data="show_file_logs")],
+        [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")]
+    ])
+    await callback.message.edit_text(
+        "📝 **Раздел Логов**\n\nВыберите тип логов для просмотра:",
+        reply_markup=keyboard,
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+
+async def show_db_logs(client: Client, callback: CallbackQuery):
     logs = get_recent_logs(30)
-    text = "📝 **Логи**\n\n"
+    text = "📝 **Логи базы данных**\n\n"
     if logs:
         for log in logs:
             t = (log["created_at"] or "")[:19]
@@ -1892,9 +1908,38 @@ async def show_logs(client: Client, callback: CallbackQuery):
     else:
         text += "Логов нет."
     keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+        InlineKeyboardButton("◀ Назад", callback_data="show_logs")
     ]])
     await callback.message.edit_text(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_file_logs(client: Client, callback: CallbackQuery):
+    text = "📄 **Системные логи (logs/mmovote.log)**\n\n"
+    log_path = "logs/mmovote.log"
+    
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🔄 Обновить", callback_data="show_file_logs"),
+        InlineKeyboardButton("◀ Назад", callback_data="show_logs")
+    ]])
+    
+    if os.path.exists(log_path):
+        try:
+            with open(log_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()
+                last_lines = lines[-30:]
+                log_text = "".join(last_lines)
+                
+                if len(log_text) > 3800:
+                    log_text = log_text[-3800:]
+                
+                text += f"```text\n{log_text}\n```"
+        except Exception as e:
+            text += f"❌ **Ошибка чтения файла**: `{e}`"
+    else:
+        text += "❌ **Файл логов не найден** (`logs/mmovote.log` не существует)."
+        
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 

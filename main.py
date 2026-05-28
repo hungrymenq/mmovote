@@ -184,9 +184,19 @@ async def pre_vote_proxy_check():
     )
     
     if bot_app:
+        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        ])
         for admin_id in config.ADMIN_IDS:
             try:
-                await bot_app.send_message(admin_id, notify_text, parse_mode=ParseMode.MARKDOWN)
+                await bot_app.send_message(
+                    admin_id,
+                    notify_text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
             except Exception as ex:
                 logger.warning(f"Failed to notify admin {admin_id} about proxies: {ex}")
 
@@ -200,9 +210,38 @@ async def scheduled_vote():
     
     if not accounts:
         logger.info("No active accounts to vote — skipping scheduled task")
+        if bot_app:
+            from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+            from pyrogram.enums import ParseMode
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+                [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+            ])
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    await bot_app.send_message(
+                        admin_id,
+                        "⏰ **Ежедневное голосование пропущено**\n\nНет активных аккаунтов, готовых к голосованию на сегодня.",
+                        reply_markup=keyboard,
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to notify admin {admin_id}: {ex}")
         return
     
     logger.info(f"Found {len(accounts)} accounts to vote")
+    
+    # Notify admins about start
+    if bot_app:
+        for admin_id in config.ADMIN_IDS:
+            try:
+                await bot_app.send_message(
+                    admin_id,
+                    f"⏰ **Запуск ежедневного голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except Exception as ex:
+                logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
     
     engine = VoteEngine()
     results = engine.run_all_active()
@@ -214,6 +253,31 @@ async def scheduled_vote():
             f"Voted {successful}/{len(results)} accounts")
     
     logger.info(f"⏰ Scheduled vote complete: {successful} OK, {failed} failed")
+    
+    # Notify admins about completion
+    if bot_app:
+        from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+        from pyrogram.enums import ParseMode
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+            [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+        ])
+        notify_text = (
+            f"🏁 **Ежедневное голосование завершено!**\n\n"
+            f"✅ Успешно: `{successful}`\n"
+            f"❌ Ошибок: `{failed}`\n"
+            f"📊 Всего: `{len(results)}`"
+        )
+        for admin_id in config.ADMIN_IDS:
+            try:
+                await bot_app.send_message(
+                    admin_id,
+                    notify_text,
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except Exception as ex:
+                logger.warning(f"Failed to notify admin {admin_id} about completion: {ex}")
 
 
 async def verify_votes():
