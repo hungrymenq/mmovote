@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import sys
+import time
 from datetime import datetime
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -447,6 +448,7 @@ async def start_bot_async():
         id="pre_vote_proxy_check",
         name="Pre-vote proxy check task",
         replace_existing=True,
+        misfire_grace_time=1800,  # 30 min grace time
     )
     
     # Schedule daily voting at 01:00 MSK
@@ -456,6 +458,7 @@ async def start_bot_async():
         id="daily_vote",
         name="Daily vote task",
         replace_existing=True,
+        misfire_grace_time=7200,  # 2 hours grace time (highly resilient if bot was restarting/updating)
     )
     
     # Schedule daily screenshot cleanup at 02:00 MSK
@@ -465,6 +468,7 @@ async def start_bot_async():
         id="screenshot_cleanup",
         name="Daily screenshot cleanup task",
         replace_existing=True,
+        misfire_grace_time=3600,  # 1 hour grace time
     )
     
     scheduler.start()
