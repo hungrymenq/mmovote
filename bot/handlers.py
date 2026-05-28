@@ -433,8 +433,6 @@ async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup
     conn = get_db()
     msk_now = datetime.utcnow() + timedelta(hours=3)
     today_iso = msk_now.strftime("%Y-%m-%d")
-    utc_now = datetime.utcnow()
-    today_utc = utc_now.strftime("%Y-%m-%d")
 
     for acc in accounts:
         last_vote_row = conn.execute(
@@ -446,8 +444,16 @@ async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup
         vote = None
         if last_vote_row:
             vote = dict(last_vote_row)
-            vote_date_str = vote["voted_at"].replace("T", " ").split(" ")[0]
-            is_today = (vote_date_str == today_iso) or (vote_date_str == today_utc)
+            try:
+                dt = datetime.fromisoformat(vote["voted_at"])
+                if dt.tzinfo is None:
+                    dt = dt.astimezone()
+                import pytz
+                dt_msk = dt.astimezone(pytz.timezone("Europe/Moscow"))
+                vote_date_str = dt_msk.strftime("%Y-%m-%d")
+            except Exception:
+                vote_date_str = vote["voted_at"].replace("T", " ").split(" ")[0]
+            is_today = (vote_date_str == today_iso)
 
         # Build today's vote status string
         if is_today and vote:
@@ -1503,15 +1509,20 @@ async def prompt_delete_account(client: Client, callback: CallbackQuery):
 
 async def handle_delete_account_by_number(client: Client, message: Message, num: int):
     accounts = get_all_accounts()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 К списку аккаунтов", callback_data="admin_accounts")],
+        [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+    ])
     if 1 <= num <= len(accounts):
         acc = accounts[num - 1]
         delete_account(acc["id"])
         await message.reply(
             f"🗑 **Аккаунт удален**\n`{acc['email']}`",
+            reply_markup=keyboard,
             parse_mode=ParseMode.MARKDOWN
         )
     else:
-        await message.reply("❌ Неверный номер")
+        await message.reply("❌ Неверный номер", reply_markup=keyboard)
 
 
 # ─── EDIT ACCOUNT ───
@@ -1550,21 +1561,28 @@ async def handle_edit_account_by_number(client: Client, message: Message, parts:
     """Handle admin edit: `1:пароль:newpass` or `1:ник:NewNick` or `1:всё:pass:ник`"""
     from db.models import get_db
     accounts = get_all_accounts()
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📋 К списку аккаунтов", callback_data="admin_accounts")],
+        [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+    ])
 
     try:
         num = int(parts[0].strip())
     except ValueError:
         await message.reply("❌ Номер должен быть числом. Пример: `2:2:NewNick`",
+                            reply_markup=keyboard,
                             parse_mode=ParseMode.MARKDOWN)
         return
 
     if not (1 <= num <= len(accounts)):
         await message.reply(f"❌ Неверный номер. Всего аккаунтов: `{len(accounts)}`",
+                            reply_markup=keyboard,
                             parse_mode=ParseMode.MARKDOWN)
         return
 
     if len(parts) < 3:
         await message.reply("❌ Мало данных. Формат: `НОМЕР:ЧТО:ЗНАЧЕНИЕ`\nПример: `2:2:NewNick`",
+                            reply_markup=keyboard,
                             parse_mode=ParseMode.MARKDOWN)
         return
 
@@ -1603,12 +1621,14 @@ async def handle_edit_account_by_number(client: Client, message: Message, parts:
             f"❌ Неизвестное поле: `{field}`\n"
             "Доступно: `1` — пароль, `2` — ник, `3` — всё\n"
             "Пример: `2:2:NewNick`",
+            reply_markup=keyboard,
             parse_mode=ParseMode.MARKDOWN
         )
         return
 
     if not updates:
         await message.reply("❌ Нет данных для изменения. Пример: `2:2:NewNick`",
+                            reply_markup=keyboard,
                             parse_mode=ParseMode.MARKDOWN)
         return
 
@@ -1635,9 +1655,7 @@ async def handle_edit_account_by_number(client: Client, message: Message, parts:
         f"✏️ **Аккаунт обновлён**\n"
         f"`{acc['email']}`\n"
         f"Изменено: `{' + '.join(msg_parts)}`",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("📋 К списку", callback_data="admin_accounts")
-        ]]),
+        reply_markup=keyboard,
         parse_mode=ParseMode.MARKDOWN
     )
 
@@ -1841,7 +1859,11 @@ async def stop_voting(client: Client, callback: CallbackQuery):
         await callback.answer("Не запущено", show_alert=True)
         return
     voting_in_progress = False
-    await callback.message.edit_text("⏹ **Остановлено**", parse_mode=ParseMode.MARKDOWN)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+        [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+    ])
+    await callback.message.edit_text("⏹ **Голосование остановлено**", reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 
@@ -2104,18 +2126,14 @@ async def handle_text_message(client: Client, message: Message):
             set_setting("delete_account_pending", "")
             try:
                 num = int(text.strip())
-                accounts = get_all_accounts()
-                if 1 <= num <= len(accounts):
-                    acc = accounts[num - 1]
-                    delete_account(acc["id"])
-                    await message.reply(
-                        f"🗑 **Аккаунт удален**\n`{acc['email']}`",
-                        parse_mode=ParseMode.MARKDOWN
-                    )
-                else:
-                    await message.reply("❌ Неверный номер")
+                await handle_delete_account_by_number(client, message, num)
             except ValueError:
+                keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📋 К списку аккаунтов", callback_data="admin_accounts")],
+                    [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+                ])
                 await message.reply("❌ Напиши просто номер, например: `3`",
+                                    reply_markup=keyboard,
                                     parse_mode=ParseMode.MARKDOWN)
             return
 
@@ -2131,6 +2149,10 @@ async def handle_text_message(client: Client, message: Message):
         assign_pending = get_setting("assign_proxy_pending", "")
         if assign_pending == "1" and ":" in text:
             set_setting("assign_proxy_pending", "")
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📋 К списку аккаунтов", callback_data="admin_accounts")],
+                [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
+            ])
             try:
                 parts = text.strip().split(":", 1)
                 num = int(parts[0].strip())
@@ -2144,12 +2166,14 @@ async def handle_text_message(client: Client, message: Message):
                         f"🔗 **Прокси назначен**\n"
                         f"Аккаунт: `{acc['email']}`\n"
                         f"Прокси: `{proxy_str[:50]}`",
+                        reply_markup=keyboard,
                         parse_mode=ParseMode.MARKDOWN
                     )
                 else:
-                    await message.reply("❌ Неверный номер")
+                    await message.reply("❌ Неверный номер", reply_markup=keyboard)
             except (ValueError, IndexError):
                 await message.reply("❌ Формат: `3:http://user:pass@1.2.3.4:8080`",
+                                    reply_markup=keyboard,
                                     parse_mode=ParseMode.MARKDOWN)
             return
 
