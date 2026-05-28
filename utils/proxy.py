@@ -47,6 +47,13 @@ def _guess_protocol(host: str, port: int) -> str:
 def parse_proxy(proxy_str: str) -> Optional[dict]:
     """Parse proxy string into components"""
     proxy_str = proxy_str.strip()
+    # GoLogin free proxy format check (e.g. "Соединенные Штаты Америки 35ms socks5 elite 64.188.77.221:1080")
+    gologin_match = re.search(r'\b(socks5|socks4|http|https)\s+\w+\s+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d+)\b', proxy_str, re.IGNORECASE)
+    if gologin_match:
+        proto = gologin_match.group(1).lower()
+        addr = gologin_match.group(2)
+        proxy_str = f"{proto}://{addr}"
+
     for pattern in PROXY_PATTERNS:
         m = re.match(pattern, proxy_str)
         if m:
@@ -167,7 +174,7 @@ def get_working_proxy_for_vote() -> Optional[str]:
         active_count = conn.execute("SELECT COUNT(*) FROM proxies WHERE status IN ('untested', 'working')").fetchone()[0]
         if active_count < 10:
             logger.info(f"Active proxy count ({active_count}) is low! Automatically scraping new ones...")
-            scraped = scrape_geonode_proxies()
+            scraped = scrape_geonode_proxies() + scrape_gologin_proxies()
             if scraped:
                 added = 0
                 for p_str in scraped:
@@ -399,6 +406,33 @@ def scrape_geonode_proxies() -> List[str]:
     except Exception as e:
         logger.warning(f"ProxyScrape error: {e}")
 
+    return list(set(proxies))
+
+
+def scrape_gologin_proxies() -> List[str]:
+    """
+    Scrape free proxies from gologin.com (geoxy.io API)
+    Returns list of proxy strings
+    """
+    proxies = []
+    try:
+        url = "https://geoxy.io/proxies?count=99999"
+        headers = {
+            "Authorization": "BgPXfhUc8CAhK7wGOqzqz9m77j3sH7",
+            "Content-Type": "application/json"
+        }
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code == 200:
+            data = resp.json()
+            for item in data:
+                address = item.get("address", "")
+                protocols = item.get("protocols", [])
+                if address and protocols:
+                    proto = protocols[0].lower()
+                    proxies.append(f"{proto}://{address}")
+            logger.info(f"GoLogin API: {len(proxies)} proxies found")
+    except Exception as e:
+        logger.warning(f"GoLogin API scrape error: {e}")
     return list(set(proxies))
 
 

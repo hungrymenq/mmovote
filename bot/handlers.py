@@ -363,6 +363,10 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         await callback.answer("⛔ Доступ только администратору", show_alert=True)
         return
 
+    if data.startswith("scrape_src_"):
+        await handle_scrape_proxies_by_src(client, callback)
+        return
+
     handlers = {
         "admin_panel": show_admin_panel,
         "admin_accounts": show_admin_accounts,
@@ -373,6 +377,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "show_logs": show_logs,
         "add_account": prompt_add_account,
         "add_proxy": prompt_add_proxy,
+        "prompt_scrape_sources": prompt_scrape_sources,
         "scrape_proxies": handle_scrape_proxies,
         "check_all_proxies": handle_check_all_proxies,
         "delete_account": prompt_delete_account,
@@ -1250,7 +1255,7 @@ async def show_admin_proxies(client: Client, callback: CallbackQuery):
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy"),
-         InlineKeyboardButton("🌍 Спарсить бесплатные", callback_data="scrape_proxies")],
+         InlineKeyboardButton("🌍 Спарсить бесплатные", callback_data="prompt_scrape_sources")],
         [InlineKeyboardButton("🔄 Проверить все", callback_data="check_all_proxies")],
         [InlineKeyboardButton("🗑 Удалить нерабочие", callback_data="delete_failed_proxies"),
          InlineKeyboardButton("🗑 Удалить все", callback_data="delete_all_proxies")],
@@ -1264,42 +1269,89 @@ async def show_admin_proxies(client: Client, callback: CallbackQuery):
 
 # ─── PROXY MANAGEMENT ───
 
-async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
-    """Scrape free proxies from geonode and other sources"""
+async def prompt_scrape_sources(client: Client, callback: CallbackQuery):
+    """Show options for scraping proxies"""
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🌍 Geonode & others", callback_data="scrape_src_geonode")],
+        [InlineKeyboardButton("🌍 GoLogin (geoxy.io)", callback_data="scrape_src_gologin")],
+        [InlineKeyboardButton("🔥 Спарсить всё (All)", callback_data="scrape_src_all")],
+        [InlineKeyboardButton("◀ Назад в прокси", callback_data="admin_proxies")],
+    ])
     await callback.message.edit_text(
-        "🌍 **Сбор бесплатных прокси...**\n\n"
-        "Парсинг geonode.com и других источников...",
+        "🌍 **Выбор источника для сбора прокси**\n\n"
+        "Выберите, с какого ресурса вы хотите собрать бесплатные прокси:\n\n"
+        "1. **Geonode & others**: сбор с Geonode, TheSpeedX и ProxyScrape.\n"
+        "2. **GoLogin (geoxy.io)**: сбор с бесплатного пула GoLogin (socks5/elite).\n"
+        "3. **Спарсить всё**: сбор со всех доступных источников одновременно.",
+        reply_markup=keyboard,
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer()
 
-    from utils.proxy import scrape_geonode_proxies, import_proxies_from_text
-    proxies = scrape_geonode_proxies()
+
+async def handle_scrape_proxies_by_src(client: Client, callback: CallbackQuery):
+    """Scrape free proxies from selected source"""
+    source = callback.data.split("_")[-1]  # geonode, gologin, all
+    
+    source_names = {
+        "geonode": "Geonode и другие источники",
+        "gologin": "GoLogin (geoxy.io)",
+        "all": "все источники (Geonode + GoLogin)"
+    }
+    
+    await callback.message.edit_text(
+        f"🌍 **Сбор бесплатных прокси...**\n\n"
+        f"Идет парсинг: {source_names.get(source, source)}...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    from utils.proxy import scrape_geonode_proxies, scrape_gologin_proxies, import_proxies_from_text
+    
+    proxies = []
+    if source == "geonode":
+        proxies = scrape_geonode_proxies()
+    elif source == "gologin":
+        proxies = scrape_gologin_proxies()
+    elif source == "all":
+        proxies_geonode = scrape_geonode_proxies()
+        proxies_gologin = scrape_gologin_proxies()
+        proxies = list(set(proxies_geonode + proxies_gologin))
 
     if proxies:
         text = "\n".join(proxies)
         added, failed = import_proxies_from_text(text)
         await callback.message.edit_text(
             f"🌍 **Сбор завершен!**\n\n"
+            f"📍 Источник: *{source_names.get(source, source)}*\n"
             f"✅ Найдено и добавлено: `{added}` прокси\n"
-            f"❌ Ошибок: `{failed}`\n\n"
+            f"❌ Ошибок/дубликатов: `{failed}`\n\n"
             f"Теперь проверь их статус в 🔌 Прокси",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
             ], [
-                InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+                InlineKeyboardButton("◀ Назад в прокси", callback_data="admin_proxies")
             ]]),
             parse_mode=ParseMode.MARKDOWN
         )
     else:
         await callback.message.edit_text(
-            "❌ **Не удалось получить прокси.**\n"
-            "Попробуй добавить вручную через «➕ Добавить прокси»",
+            f"❌ **Не удалось получить прокси.**\n"
+            f"Источник: {source_names.get(source, source)}\n\n"
+            f"Попробуй еще раз или добавь вручную через «➕ Добавить прокси»",
             reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("◀ Назад", callback_data="admin_panel")
+                InlineKeyboardButton("◀ Назад к выбору", callback_data="prompt_scrape_sources")
+            ], [
+                InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
             ]]),
             parse_mode=ParseMode.MARKDOWN
         )
+
+
+async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
+    """Fallback handler for backward compatibility"""
+    callback.data = "scrape_src_geonode"
+    await handle_scrape_proxies_by_src(client, callback)
 
 
 async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
