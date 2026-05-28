@@ -272,27 +272,13 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
         await callback.answer()
         return
 
-    text += f"💳 Ваши привязанные аккаунты (`{len(accounts)}`):\n\n"
-
-    for acc in accounts:
-        last_vote = acc["last_vote"][:16] if acc["last_vote"] else "никогда"
-        status_emoji = "🟢" if acc["status"] == "active" else "🔴"
-        proxy_info = f"`{acc.get('proxy')[:30]}...`" if acc.get('proxy') else "🆓 бесплатные из базы"
-        text += (
-            f"🔹 **{acc['nickname'] or 'Без ника'}**\n"
-            f"   ├ 📧 Email: `{acc['email']}`\n"
-            f"   ├ 📊 Всего голосов: `{acc['votes_total']}`\n"
-            f"   ├ 📅 Последний голос: `{last_vote}`\n"
-            f"   ├ 🌐 Прокси: {proxy_info}\n"
-            f"   └ 🚦 Статус: `{acc['status']}` {status_emoji}\n\n"
-        )
-
-    # Get latest vote info for each account
     from db.models import get_db
     from datetime import datetime, timedelta
     conn = get_db()
     msk_now = datetime.utcnow() + timedelta(hours=3)
     today_iso = msk_now.strftime("%Y-%m-%d")
+    utc_now = datetime.utcnow()
+    today_utc = utc_now.strftime("%Y-%m-%d")
 
     for acc in accounts:
         last_vote_row = conn.execute(
@@ -305,19 +291,32 @@ async def user_cabinet(client: Client, callback: CallbackQuery):
         if last_vote_row:
             vote = dict(last_vote_row)
             vote_date_str = vote["voted_at"].replace("T", " ").split(" ")[0]
-            utc_now = datetime.utcnow()
-            today_utc = utc_now.strftime("%Y-%m-%d")
             is_today = (vote_date_str == today_iso) or (vote_date_str == today_utc)
 
+        # Build today's vote status string
         if is_today and vote:
             if vote["confirmed"]:
-                text += f"✅ **{acc['nickname'] or acc['email']}**: голос засчитан на сегодня\n"
+                daily_status = "✅ Засчитан"
             elif vote["error"]:
-                text += f"❌ **{acc['nickname'] or acc['email']}**: голос не засчитан ({vote['error']})\n"
+                daily_status = f"❌ Не засчитан ({vote['error'][:50]})"
             else:
-                text += f"⏳ **{acc['nickname'] or acc['email']}**: сегодня проголосовал (ожидает проверки)\n"
+                daily_status = "⏳ Ожидает подтверждения"
         else:
-            text += f"⚪️ **{acc['nickname'] or acc['email']}**: сегодня еще не голосовал\n"
+            daily_status = "⚪️ Еще не голосовал"
+
+        last_vote = acc["last_vote"][:16] if acc["last_vote"] else "никогда"
+        status_emoji = "🟢" if acc["status"] == "active" else "🔴"
+        proxy_info = f"`{acc.get('proxy')[:30]}...`" if acc.get('proxy') else "🆓 бесплатные из базы"
+        
+        text += (
+            f"🔹 **{acc['nickname'] or acc['email']}**\n"
+            f"   ├ 📧 Email: `{acc['email']}`\n"
+            f"   ├ 📊 Всего голосов: `{acc['votes_total']}`\n"
+            f"   ├ 📅 Последний голос: `{last_vote}`\n"
+            f"   ├ 🌐 Прокси: {proxy_info}\n"
+            f"   ├ 🚦 Статус: `{acc['status']}` {status_emoji}\n"
+            f"   └ 📊 Сегодняшний голос: **{daily_status}**\n\n"
+        )
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить аккаунт", callback_data="user_add_acc"),
@@ -435,20 +434,7 @@ async def check_user_vote(client: Client, callback: CallbackQuery):
                         parsed_ok = True
 
                 if not parsed_ok:
-                    page_text = html.lower()
-                    has_vote_marker = any(w in page_text for w in [
-                        "ваш голос принят", "спасибо", "vote accepted", "вы уже голосовали", "проголосовал"
-                    ])
-                    if has_vote_marker:
-                        results.append(f"✅ **{acc['nickname'] or acc['email']}**: голос есть на сайте ✔️")
-                        conn.execute(
-                            "UPDATE votes SET confirmed=1, confirmed_at=? "
-                            "WHERE account_id=? AND confirmed=0",
-                            (datetime.now().isoformat(), acc["id"])
-                        )
-                        conn.commit()
-                    else:
-                        results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: на странице нет отметки о голосе")
+                    results.append(f"⚠️ **{acc['nickname'] or acc['email']}**: не удалось прочитать таблицу истории голосов")
             else:
                 results.append(f"❌ **{acc['nickname'] or acc['email']}**: не удалось войти")
             engine.close()

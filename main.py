@@ -91,24 +91,111 @@ async def scheduled_vote():
 
 
 async def verify_votes():
-    """Check unconfirmed votes (older than 1 hour)"""
-    from db.models import get_unconfirmed_votes, confirm_vote
+    """Check unconfirmed votes (older than 55 min) using voter engine"""
+    from db.models import get_unconfirmed_votes, confirm_vote, get_db, add_log
+    import re
+    import os
+    from datetime import datetime, timedelta
+    from engine.voter import VoteEngine
+    import config
     
     votes = get_unconfirmed_votes()
     if not votes:
         return
     
-    logger.info(f"🔍 Checking {len(votes)} unconfirmed votes...")
+    logger.info(f"🔍 Checking {len(votes)} unconfirmed votes in background...")
     
-    for vote in votes:
-        # Try logging in and checking vote status
-        # This would check the server page for vote confirmation
-        # For now, we'll mark as confirmed after 1 hour as approximate
-        confirm_vote(vote["id"])
-        logger.info(f"✅ Vote {vote['id']} confirmed")
+    # Group by account to avoid logging in multiple times
+    from collections import defaultdict
+    account_votes = defaultdict(list)
+    for v in votes:
+        account_votes[v["account_id"]].append(v)
+        
+    conn = get_db()
     
-    if votes:
-        add_log(0, "verify_complete", f"Confirmed {len(votes)} votes")
+    for account_id, v_list in account_votes.items():
+        first_vote = v_list[0]
+        email = first_vote["email"]
+        password = first_vote["password"]
+        proxy = first_vote["proxy"]
+        
+        logger.info(f"Background checking votes for {email}...")
+        
+        try:
+            engine = VoteEngine()
+            if not proxy and config.USE_PROXY:
+                try:
+                    from utils.proxy import get_working_proxy_for_vote
+                    proxy = get_working_proxy_for_vote() or ""
+                except:
+                    pass
+            engine._create_driver(proxy=proxy)
+            
+            if engine.login(email, password):
+                engine.driver.get("https://mmotop.ru/users/votes")
+                engine._random_delay(4, 6)
+                
+                html = engine.driver.page_source
+                tbody_match = re.search(r'<tbody>(.*?)</tbody>', html, re.DOTALL | re.IGNORECASE)
+                
+                if tbody_match:
+                    tbody_html = tbody_match.group(1)
+                    rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
+                    
+                    # Parse all date rows
+                    parsed_dates = []
+                    for row in rows:
+                        cells = re.findall(r'<td[^>]*>(.*?)</td>', row, re.DOTALL | re.IGNORECASE)
+                        if len(cells) >= 1:
+                            d_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
+                            parsed_dates.append(d_str)
+                            
+                    for vote in v_list:
+                        # Convert YYYY-MM-DD from voted_at to DD-MM-YYYY
+                        parts = vote["voted_at"].replace("T", " ").split(" ")[0].split("-")
+                        if len(parts) == 3:
+                            target_date = f"{parts[2]}-{parts[1]}-{parts[0]}"
+                        else:
+                            target_date = ""
+                            
+                        found = False
+                        for pd in parsed_dates:
+                            if target_date and target_date in pd:
+                                found = True
+                                break
+                                
+                        if found:
+                            conn.execute(
+                                "UPDATE votes SET confirmed=1, confirmed_at=? WHERE id=?",
+                                (datetime.now().isoformat(), vote["id"])
+                            )
+                            logger.info(f"✅ Background verified vote {vote['id']} date {target_date}")
+                        else:
+                            # Not found yet, we do NOT confirm it
+                            # If it is older than 3 hours, we mark it as failed. Otherwise leave it to check again
+                            # Normalize ISO timestamp for fromisoformat
+                            ts_str = vote["voted_at"]
+                            if " " in ts_str:
+                                ts_str = ts_str.replace(" ", "T")
+                            # Strip milliseconds if present and too long
+                            if "." in ts_str:
+                                ts_str = ts_str.split(".")[0]
+                            age = datetime.now() - datetime.fromisoformat(ts_str)
+                            if age > timedelta(hours=3):
+                                conn.execute(
+                                    "UPDATE votes SET confirmed=0, error=? WHERE id=?",
+                                    ("Голос не появился в истории за 3 часа", vote["id"])
+                                )
+                                logger.info(f"❌ Background marked vote {vote['id']} date {target_date} as failed (timeout)")
+                else:
+                    logger.warning(f"No history table found for {email}")
+            else:
+                logger.warning(f"Login failed for {email}")
+            engine.close()
+        except Exception as ex:
+            logger.error(f"Error background verifying for {email}: {ex}")
+            
+    conn.commit()
 
 
 async def start_bot_async():
