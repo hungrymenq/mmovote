@@ -2,23 +2,23 @@
 title MMOVote Bot Launcher
 chcp 65001 > nul
 
+cd /d "%~dp0"
+
 echo =========================================
 echo       MMOVote Bot - Windows Launcher
 echo =========================================
 
-cd /d "%~dp0"
-
-:: Check if Python is installed
+rem Check Python
 python --version >nul 2>&1
 if errorlevel 1 (
     echo [ERROR] Python не найден на вашей системе!
-    echo Установите Python 3.9+ и добавьте его в PATH.
+    echo Пожалуйста, установите Python 3.9+ и обязательно поставьте галочку "Add Python to PATH" при установке.
     pause
     exit /b 1
 )
 
-:: Check if virtual environment exists
-if not exist "venv" (
+rem Create venv if not exists
+if not exist venv (
     echo [INFO] Виртуальное окружение не найдено. Создание venv...
     python -m venv venv
     if errorlevel 1 (
@@ -26,31 +26,29 @@ if not exist "venv" (
         pause
         exit /b 1
     )
-    
-    echo [INFO] Активация виртуального окружения...
-    call venv\Scripts\activate
-    
-    echo [INFO] Обновление pip...
-    python -m pip install --upgrade pip
-    
+)
+
+rem Activate venv
+call venv\Scripts\activate
+
+rem Install requirements if seleniumbase is not installed yet
+if not exist venv\Lib\site-packages\seleniumbase (
     echo [INFO] Установка зависимостей из requirements.txt...
+    python -m pip install --upgrade pip
     pip install -r requirements.txt
     if errorlevel 1 (
         echo [ERROR] Ошибка при установке зависимостей.
         pause
         exit /b 1
     )
-    echo [SUCCESS] Все зависимости установлены.
-) else (
-    echo [INFO] Активация существующего виртуального окружения...
-    call venv\Scripts\activate
+    echo [SUCCESS] Все зависимости успешно установлены!
 )
 
-:: Check if .env file exists
-if not exist ".env" (
+rem Check .env
+if not exist .env (
     echo [WARNING] Файл .env не найден! Копирую из .env.example...
     copy .env.example .env
-    echo [WARNING] Пожалуйста, заполните файл .env вашими ключами (BOT_TOKEN, ADMIN_IDS и др.) и запустите батник снова.
+    echo [WARNING] Пожалуйста, настройте файл .env вашими ключами (BOT_TOKEN, ADMIN_IDS и др.).
     notepad .env
     pause
     exit /b 0
@@ -59,6 +57,9 @@ if not exist ".env" (
 echo [INFO] Запуск бота MMOVote...
 echo =========================================
 python main.py
+if errorlevel 1 (
+    echo.
+    echo [WARNING] Бот завершился с ошибкой.
+)
 echo =========================================
-echo [INFO] Бот завершил работу.
 pause
