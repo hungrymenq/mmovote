@@ -2174,17 +2174,25 @@ async def restart_bot(client: Client, callback: CallbackQuery):
     except Exception as rex:
         logger.error(f"Failed to write restart_info: {rex}")
 
-    # Make restart script executable
-    restart_script = os.path.join(project_root, "restart.sh")
-    subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
-    
-    # Fork restart process
-    subprocess.Popen(
-        ["bash", restart_script],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=project_root
-    )
+    if os.name == "nt":
+        # Windows restart logic: wait 1s to allow parent process to exit, then launch python
+        import sys
+        cmd_str = f'timeout /t 1 /nobreak && "{sys.executable}" main.py'
+        subprocess.Popen(
+            ["cmd.exe", "/c", cmd_str],
+            cwd=project_root,
+            creationflags=subprocess.CREATE_NEW_CONSOLE
+        )
+    else:
+        # Linux/Termux restart logic
+        restart_script = os.path.join(project_root, "restart.sh")
+        subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
+        subprocess.Popen(
+            ["bash", restart_script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=project_root
+        )
     os._exit(0)
 
 
