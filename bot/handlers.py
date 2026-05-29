@@ -2175,11 +2175,9 @@ async def restart_bot(client: Client, callback: CallbackQuery):
         logger.error(f"Failed to write restart_info: {rex}")
 
     if os.name == "nt":
-        # Windows restart logic: wait 1s to allow parent process to exit, then launch python
-        import sys
-        cmd_str = f'timeout /t 1 /nobreak && "{sys.executable}" main.py'
+        # Windows restart logic: wait 1s to allow parent process to exit, then launch run.bat
         subprocess.Popen(
-            ["cmd.exe", "/c", cmd_str],
+            ["cmd.exe", "/c", "timeout /t 1 /nobreak && run.bat"],
             cwd=project_root,
             creationflags=subprocess.CREATE_NEW_CONSOLE
         )
