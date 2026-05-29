@@ -29,6 +29,114 @@ from db.models import add_vote, update_account_after_vote, add_log
 
 logger = logging.getLogger("mmovote.engine")
 
+# Monkeypatch SeleniumBase proxy extension creation to use fixed MV3 asyncBlocking code
+import zipfile
+from contextlib import suppress
+import seleniumbase.core.proxy_helper as sb_proxy_helper
+
+def fixed_create_proxy_ext(
+    proxy_string,
+    proxy_user,
+    proxy_pass,
+    proxy_scheme="http",
+    bypass_list=None,
+    zip_it=True,
+):
+    if not bypass_list:
+        bypass_list = ""
+        
+    proxy_protocol = ""
+    if proxy_string.count("://") == 1:
+        proxy_protocol = proxy_string.split("://")[0] + "://"
+        proxy_string = proxy_string.split("://")[1]
+    proxy_host = proxy_protocol + proxy_string.split(":")[0]
+    proxy_port = proxy_string.split(":")[1]
+    
+    background_js = (
+        "var config = {\n"
+        "    mode: 'fixed_servers',\n"
+        "    rules: {\n"
+        "      singleProxy: {\n"
+        "        scheme: 'http',\n"
+        "        host: '%s',\n"
+        "        port: parseInt('%s')\n"
+        "      },\n"
+        "    bypassList: ['%s']\n"
+        "    }\n"
+        "  };\n"
+        "chrome.proxy.settings.set({value: config, scope: 'regular'}, function() {});\n"
+        "chrome.webRequest.onAuthRequired.addListener(\n"
+        "    (details, callback) => {\n"
+        "        callback({\n"
+        "            authCredentials: {\n"
+        "                username: '%s',\n"
+        "                password: '%s'\n"
+        "            }\n"
+        "        });\n"
+        "    },\n"
+        "    {urls: ['<all_urls>']},\n"
+        "    ['asyncBlocking']\n"
+        ");" % (
+            proxy_scheme,
+            proxy_host,
+            proxy_port,
+            bypass_list,
+            proxy_user,
+            proxy_pass,
+        )
+    )
+    
+    manifest_json = (
+        "{\n"
+        "\"version\": \"1.0.0\",\n"
+        "\"manifest_version\": 3,\n"
+        "\"name\": \"Chrome Proxy\",\n"
+        "\"permissions\": [\n"
+        "    \"proxy\",\n"
+        "    \"tabs\",\n"
+        "    \"unlimitedStorage\",\n"
+        "    \"storage\",\n"
+        "    \"webRequest\",\n"
+        "    \"webRequestAuthProvider\"\n"
+        "],\n"
+        "\"host_permissions\": [\n"
+        "    \"<all_urls>\"\n"
+        "],\n"
+        "\"background\": {\n"
+        "\"service_worker\": \"background.js\"\n"
+        "},\n"
+        "\"minimum_chrome_version\":\"88.0.0\"\n"
+        "}"
+    )
+    
+    downloads_path = os.path.join(os.path.abspath("."), sb_proxy_helper.DOWNLOADS_DIR)
+    if not os.path.exists(downloads_path):
+        os.mkdir(downloads_path)
+        
+    if zip_it:
+        zf = zipfile.ZipFile(sb_proxy_helper.PROXY_ZIP_PATH, mode="w")
+        zf.writestr("background.js", background_js)
+        zf.writestr("manifest.json", manifest_json)
+        zf.close()
+        with suppress(Exception):
+            import seleniumbase.fixtures.shared_utils as shared_utils
+            shared_utils.make_writable(sb_proxy_helper.PROXY_ZIP_PATH)
+    else:
+        proxy_ext_dir = sb_proxy_helper.PROXY_DIR_PATH
+        if not os.path.exists(proxy_ext_dir):
+            os.mkdir(proxy_ext_dir)
+        with suppress(Exception):
+            import seleniumbase.fixtures.shared_utils as shared_utils
+            shared_utils.make_writable(proxy_ext_dir)
+        manifest_file = os.path.join(proxy_ext_dir, "manifest.json")
+        with open(manifest_file, mode="w") as f:
+            f.write(manifest_json)
+        background_file = os.path.join(proxy_ext_dir, "background.js")
+        with open(background_file, mode="w") as f:
+            f.write(background_js)
+
+sb_proxy_helper.create_proxy_ext = fixed_create_proxy_ext
+
 SCREENSHOTS_DIR = "screenshots"
 
 
@@ -55,6 +163,90 @@ class VoteEngine:
             sb_proxy = proxy[7:]
         elif proxy.startswith("https://"):
             sb_proxy = proxy[8:]
+
+        # Handle authenticated proxies via a custom MV3 extension to avoid browser prompts
+        if "@" in sb_proxy:
+            logger.info("Authenticated proxy detected. Generating custom extension and using non-UC mode...")
+            try:
+                username_password, host_port = sb_proxy.split("@", 1)
+                proxy_user, proxy_pass = username_password.split(":", 1)
+                proxy_host, proxy_port = host_port.split(":", 1)
+                
+                proxy_ext_dir = os.path.abspath(os.path.join("downloaded_files", "proxy_ext_dir"))
+                if not os.path.exists(proxy_ext_dir):
+                    os.makedirs(proxy_ext_dir)
+                    
+                background_js = (
+                    "var config = {\n"
+                    "    mode: 'fixed_servers',\n"
+                    "    rules: {\n"
+                    "      singleProxy: {\n"
+                    "        scheme: 'http',\n"
+                    "        host: '%s',\n"
+                    "        port: parseInt('%s')\n"
+                    "      }\n"
+                    "    }\n"
+                    "  };\n"
+                    "chrome.proxy.settings.set({value: config, scope: 'regular'}, function() {});\n"
+                    "chrome.webRequest.onAuthRequired.addListener(\n"
+                    "    (details, callback) => {\n"
+                    "        callback({\n"
+                    "            authCredentials: {\n"
+                    "                username: '%s',\n"
+                    "                password: '%s'\n"
+                    "            }\n"
+                    "        });\n"
+                    "    },\n"
+                    "    {urls: ['<all_urls>']},\n"
+                    "    ['asyncBlocking']\n"
+                    ");" % (proxy_host, proxy_port, proxy_user, proxy_pass)
+                )
+                
+                manifest_json = """{
+"version": "1.0.0",
+"manifest_version": 3,
+"name": "Chrome Proxy",
+"permissions": [
+    "proxy",
+    "tabs",
+    "unlimitedStorage",
+    "storage",
+    "webRequest",
+    "webRequestAuthProvider"
+],
+"host_permissions": [
+    "<all_urls>"
+],
+"background": {
+    "service_worker": "background.js"
+},
+"minimum_chrome_version":"88.0.0"
+}"""
+                with open(os.path.join(proxy_ext_dir, "manifest.json"), "w", encoding="utf-8") as f:
+                    f.write(manifest_json)
+                with open(os.path.join(proxy_ext_dir, "background.js"), "w", encoding="utf-8") as f:
+                    f.write(background_js)
+                
+                driver = Driver(
+                    browser="chrome",
+                    uc=False,  # Force non-UC for extension settings to apply correctly
+                    headless=config.HEADLESS,
+                    incognito=False,
+                    agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+                    locale_code="ru",
+                    disable_csp=True,
+                    enable_sync=False,
+                    use_auto_ext=False,
+                    no_sandbox=True,
+                    disable_gpu=True,
+                    extension_dir=proxy_ext_dir,
+                )
+                driver.set_window_size(1280, 720)
+                self.driver = driver
+                return driver
+            except Exception as ex:
+                logger.warning(f"Failed to launch authenticated proxy with custom extension: {ex}. Falling back to default...")
 
         try:
             logger.info("Attempting to launch browser with SeleniumBase uc=True...")
