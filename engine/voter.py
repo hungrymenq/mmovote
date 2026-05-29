@@ -49,6 +49,13 @@ class VoteEngine:
         if config.CHROMIUM_PATH:
             options.append(f"--binary={config.CHROMIUM_PATH}")
 
+        # Clean proxy string for SeleniumBase Driver call (remove http:// or https:// prefix to allow correct credentials parsing)
+        sb_proxy = proxy
+        if proxy.startswith("http://"):
+            sb_proxy = proxy[7:]
+        elif proxy.startswith("https://"):
+            sb_proxy = proxy[8:]
+
         try:
             logger.info("Attempting to launch browser with SeleniumBase uc=True...")
             driver = Driver(
@@ -65,7 +72,7 @@ class VoteEngine:
                 use_auto_ext=False,
                 no_sandbox=True,
                 disable_gpu=True,
-                **({} if not proxy else {"proxy": proxy}),
+                **({} if not sb_proxy else {"proxy": sb_proxy}),
             )
         except Exception as e:
             logger.warning(f"Failed to launch with SeleniumBase uc=True: {e}. Trying SeleniumBase uc=False...")
@@ -84,7 +91,7 @@ class VoteEngine:
                     use_auto_ext=False,
                     no_sandbox=True,
                     disable_gpu=True,
-                    **({} if not proxy else {"proxy": proxy}),
+                    **({} if not sb_proxy else {"proxy": sb_proxy}),
                 )
             except Exception as e2:
                 logger.warning(f"Failed to launch with SeleniumBase uc=False: {e2}. Falling back to standard selenium.webdriver.Chrome...")
