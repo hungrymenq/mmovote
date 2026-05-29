@@ -26,6 +26,7 @@ PROXY_PATTERNS = [
     r'^(https?|socks4|socks5)://([^:]+):(\d+)$',
     r'^([^:]+):(\d+)$',
     r'^([^:]+):([^@]+)@([^:]+):(\d+)$',
+    r'^([^:]+):(\d+):([^:]+):([^:]+)$',
 ]
 
 # Port → most likely protocol (used when parsing bare ip:port)
@@ -73,9 +74,14 @@ def parse_proxy(proxy_str: str) -> Optional[dict]:
                             user='', pass_='',
                             str=f"{proto}://{groups[0]}:{groups[1]}")
             elif len(groups) == 4:
-                return dict(type='http', host=groups[2], port=int(groups[3]),
-                            user=groups[0], pass_=groups[1],
-                            str=f"http://{groups[0]}:{groups[1]}@{groups[2]}:{groups[3]}")
+                if '@' in proxy_str:
+                    return dict(type='http', host=groups[2], port=int(groups[3]),
+                                user=groups[0], pass_=groups[1],
+                                str=f"http://{groups[0]}:{groups[1]}@{groups[2]}:{groups[3]}")
+                else:
+                    return dict(type='http', host=groups[0], port=int(groups[1]),
+                                user=groups[2], pass_=groups[3],
+                                str=f"http://{groups[2]}:{groups[3]}@{groups[0]}:{groups[1]}")
     return None
 
 
@@ -447,7 +453,8 @@ def get_proxy_formats_help() -> str:
         "`http://user:pass@ip:port`\n"
         "`socks5://user:pass@ip:port`\n"
         "`ip:port`\n"
-        "`user:pass@ip:port`\n\n"
+        "`user:pass@ip:port`\n"
+        "`ip:port:user:pass`\n\n"
         "Или нажми кнопку «🌍 Спарсить бесплатные» — "
         "бот сам найдет рабочие прокси из открытых источников."
     )
