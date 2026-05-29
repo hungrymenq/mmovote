@@ -625,35 +625,41 @@ def sync_check_user_vote(acc: dict) -> dict:
             if tbody_match:
                 tbody_html = tbody_match.group(1)
                 rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
-                if rows:
-                    cells = re.findall(r'<td[^>]*>(.*?)</td>', rows[0], re.DOTALL | re.IGNORECASE)
+                
+                data_rows = []
+                for row in rows:
+                    cells = re.findall(r'<td[^>]*>(.*?)</td>', row, re.DOTALL | re.IGNORECASE)
                     if len(cells) >= 4:
-                        date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
-                        server_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
-                        nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
-                        type_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
-                        
-                        msk_now = datetime.utcnow() + timedelta(hours=3)
-                        today_msk_str = msk_now.strftime("%d-%m-%Y")
-                        
-                        if today_msk_str in date_str:
-                            result["success"] = True
-                            result["details"] = f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (Ник в игре: `{nick_str}`)"
-                            conn.execute(
-                                "UPDATE votes SET confirmed=1, confirmed_at=? "
-                                "WHERE account_id=? AND confirmed=0",
-                                (datetime.now().isoformat(), acc["id"])
-                            )
-                            conn.commit()
-                        else:
-                            result["error"] = f"голоса за сегодня ({today_msk_str}) нет в истории на сайте"
-                            conn.execute(
-                                "UPDATE votes SET confirmed=0, error=? "
-                                "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
-                                ("Голоса нет в истории за сегодня", acc["id"], acc["id"])
-                            )
-                            conn.commit()
-                        parsed_ok = True
+                        data_rows.append(cells)
+                
+                if data_rows:
+                    cells = data_rows[0]
+                    date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
+                    server_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
+                    nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
+                    type_str = re.sub(r'<[^>]+>', '', cells[3]).strip()
+                    
+                    msk_now = datetime.utcnow() + timedelta(hours=3)
+                    today_msk_str = msk_now.strftime("%d-%m-%Y")
+                    
+                    if today_msk_str in date_str:
+                        result["success"] = True
+                        result["details"] = f"✅ **{acc['nickname'] or acc['email']}**: голос **засчитан** на сайте! (Ник в игре: `{nick_str}`)"
+                        conn.execute(
+                            "UPDATE votes SET confirmed=1, confirmed_at=?"
+                            "WHERE account_id=? AND confirmed=0",
+                            (datetime.now().isoformat(), acc["id"])
+                        )
+                        conn.commit()
+                    else:
+                        result["error"] = f"голоса за сегодня ({today_msk_str}) нет в истории на сайте"
+                        conn.execute(
+                            "UPDATE votes SET confirmed=0, error=? "
+                            "WHERE account_id=? AND id = (SELECT id FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1)",
+                            ("Голоса нет в истории за сегодня", acc["id"], acc["id"])
+                        )
+                        conn.commit()
+                    parsed_ok = True
                 else:
                     msk_now = datetime.utcnow() + timedelta(hours=3)
                     today_msk_str = msk_now.strftime("%d-%m-%Y")
