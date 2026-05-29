@@ -1105,6 +1105,7 @@ class VoteEngine:
 
                 # Success!
                 result = vote_res
+                result["proxy"] = resolved_proxy
                 self.logout()
                 self.close()
                 logger.info(f"=== Finished {email}: success=True ===")
@@ -1187,7 +1188,7 @@ class VoteEngine:
                     nickname=account.get("nickname", ""),
                     screenshot_path=result.get("screenshot", ""),
                 )
-                update_account_after_vote(account["id"], success=True)
+                update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
                 result["vote_id"] = vote_id
                 result["account_email"] = account["email"]
             else:

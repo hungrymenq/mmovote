@@ -150,15 +150,22 @@ def update_account_status(account_id: int, status: str, votes_today: int = 0):
     conn.commit()
 
 
-def update_account_after_vote(account_id: int, success: bool, error: str = ""):
+def update_account_after_vote(account_id: int, success: bool, error: str = "", proxy: str = ""):
     conn = get_db()
     now = datetime.now().isoformat()
     if success:
-        conn.execute("""
-            UPDATE accounts 
-            SET last_vote=?, votes_today=votes_today+1, votes_total=votes_total+1, status='active'
-            WHERE id=?
-        """, (now, account_id))
+        if proxy:
+            conn.execute("""
+                UPDATE accounts 
+                SET last_vote=?, votes_today=votes_today+1, votes_total=votes_total+1, status='active', proxy=?
+                WHERE id=?
+            """, (now, proxy, account_id))
+        else:
+            conn.execute("""
+                UPDATE accounts 
+                SET last_vote=?, votes_today=votes_today+1, votes_total=votes_total+1, status='active'
+                WHERE id=?
+            """, (now, account_id))
     else:
         status_to_set = 'active'
         if error == 'account_not_activated':

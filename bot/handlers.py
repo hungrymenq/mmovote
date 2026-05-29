@@ -1989,7 +1989,7 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
                 server_id=config.SERVER_ID,
                 nickname=account.get("nickname", ""),
             )
-            update_account_after_vote(account["id"], success=True)
+            update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
 
             # Notify the account owner (if linked)
             if account.get("owner_tg_id"):
