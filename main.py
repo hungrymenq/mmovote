@@ -324,7 +324,7 @@ async def verify_votes():
             engine._create_driver(proxy=proxy)
             
             if engine.login(email, password):
-                engine.driver.get("https://mmotop.ru/users/votes")
+                engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
                 engine._random_delay(4, 6)
                 
                 html = engine.driver.page_source

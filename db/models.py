@@ -299,7 +299,9 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
         SELECT proxy FROM proxies 
         WHERE status='working' 
         AND (last_used IS NULL OR datetime(last_used) < datetime('now', '-24 hours'))
-        ORDER BY last_used ASC NULLS FIRST, response_time_ms ASC
+        ORDER BY CASE WHEN type IN ('http', 'https') THEN 0 ELSE 1 END ASC,
+                 last_used ASC NULLS FIRST,
+                 response_time_ms ASC
         LIMIT 1
     """).fetchone()
     
@@ -313,10 +315,22 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
     row = conn.execute("""
         SELECT proxy FROM proxies 
         WHERE status='working' 
-        ORDER BY last_used ASC NULLS FIRST, response_time_ms ASC
+        ORDER BY CASE WHEN type IN ('http', 'https') THEN 0 ELSE 1 END ASC,
+                 last_used ASC NULLS FIRST,
+                 response_time_ms ASC
         LIMIT 1
     """).fetchone()
     return row["proxy"] if row else None
+
+
+def force_reset_all_accounts():
+    """Forcefully reset all accounts' last_vote to NULL, votes_today to 0, and status to active"""
+    conn = get_db()
+    conn.execute("""
+        UPDATE accounts 
+        SET status='active', last_vote=NULL, votes_today=0
+    """)
+    conn.commit()
 
 
 def update_proxy_last_used(proxy_str: str):

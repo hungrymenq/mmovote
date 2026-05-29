@@ -405,6 +405,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "delete_failed_proxies": handle_delete_failed_proxies,
         "delete_all_proxies": handle_delete_all_proxies,
         "reset_accounts_status": handle_reset_accounts_status,
+        "force_reset_all_accounts": handle_force_reset_all_accounts,
         "admin_time_settings": show_time_settings,
         "edit_vote_time": prompt_edit_vote_time,
         "restart_bot": restart_bot,
@@ -567,7 +568,7 @@ def sync_check_user_vote(acc: dict) -> dict:
     try:
         engine._create_driver(proxy=proxy)
         if engine.login(acc["email"], acc["password"]):
-            engine.driver.get("https://mmotop.ru/users/votes")
+            engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
             engine._random_delay(3, 5)
             
             html = engine.driver.page_source
@@ -666,7 +667,7 @@ def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
         result["login_success"] = login_success
         
         if login_success:
-            engine.driver.get("https://mmotop.ru/users/votes")
+            engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
             engine._random_delay(4, 6)
             
             filename = f"votes_page_{acc_id}_{ts}.png"
@@ -1320,7 +1321,8 @@ async def show_admin_accounts(client: Client, callback: CallbackQuery):
         [InlineKeyboardButton("➕ Добавить", callback_data="add_account"),
          InlineKeyboardButton("🗑 Удалить", callback_data="delete_account")],
         [InlineKeyboardButton("✏️ Редактировать", callback_data="edit_account")],
-        [InlineKeyboardButton("🔄 Сбросить ошибки статусов", callback_data="reset_accounts_status")],
+        [InlineKeyboardButton("🔄 Сбросить ошибки", callback_data="reset_accounts_status"),
+         InlineKeyboardButton("🔥 Полный сброс всех", callback_data="force_reset_all_accounts")],
         [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
     ])
 
@@ -1563,6 +1565,14 @@ async def handle_reset_accounts_status(client: Client, callback: CallbackQuery):
     from db.models import reset_all_account_statuses
     reset_all_account_statuses()
     await callback.answer("🔄 Все статусы сброшены на Активный", show_alert=True)
+    await show_admin_accounts(client, callback)
+
+
+async def handle_force_reset_all_accounts(client: Client, callback: CallbackQuery):
+    """Forcefully reset all accounts back to active and clear voting history for today"""
+    from db.models import force_reset_all_accounts
+    force_reset_all_accounts()
+    await callback.answer("🔥 Все аккаунты сброшены: задержки очищены, можно голосовать заново", show_alert=True)
     await show_admin_accounts(client, callback)
 
 
