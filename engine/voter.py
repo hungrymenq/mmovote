@@ -729,17 +729,17 @@ class VoteEngine:
                         logger.error(f"Credentials/Account error, aborting retries: {login_err}")
                         return result
 
-                    # Otherwise mark proxy as failed
+                    # Otherwise delete proxy from database
                     if resolved_proxy:
                         try:
-                            from db.models import get_db
+                            from db.models import get_db, delete_proxy
                             conn = get_db()
                             row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                             if row:
-                                update_proxy_status(row["id"], "failed")
-                                logger.info(f"Marked proxy as failed: {resolved_proxy[:40]}")
+                                delete_proxy(row["id"])
+                                logger.info(f"Deleted non-working proxy: {resolved_proxy[:40]}")
                         except Exception as db_err:
-                            logger.warning(f"Failed to mark proxy failed: {db_err}")
+                            logger.warning(f"Failed to delete proxy: {db_err}")
 
                     logger.warning(f"Attempt {attempt + 1} failed: {login_err}. Retrying...")
                     result["error"] = login_err
@@ -758,17 +758,17 @@ class VoteEngine:
                     self.logout()
                     self.close()
 
-                    # Mark proxy as failed
+                    # Delete proxy from database after vote fail
                     if resolved_proxy:
                         try:
-                            from db.models import get_db
+                            from db.models import get_db, delete_proxy
                             conn = get_db()
                             row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                             if row:
-                                update_proxy_status(row["id"], "failed")
-                                logger.info(f"Marked proxy as failed after vote fail: {resolved_proxy[:40]}")
+                                delete_proxy(row["id"])
+                                logger.info(f"Deleted non-working proxy after vote fail: {resolved_proxy[:40]}")
                         except Exception as db_err:
-                            logger.warning(f"Failed to mark proxy failed: {db_err}")
+                            logger.warning(f"Failed to delete proxy: {db_err}")
 
                     logger.warning(f"Attempt {attempt + 1} vote failed: {vote_err}. Retrying...")
                     result["error"] = vote_err
@@ -786,17 +786,17 @@ class VoteEngine:
                 logger.error(run_err)
                 self.close()
 
-                # Mark proxy as failed
+                # Delete proxy from database after exception
                 if resolved_proxy:
                     try:
-                        from db.models import get_db
+                        from db.models import get_db, delete_proxy
                         conn = get_db()
                         row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                         if row:
-                            update_proxy_status(row["id"], "failed")
-                            logger.info(f"Marked proxy as failed after exception: {resolved_proxy[:40]}")
+                            delete_proxy(row["id"])
+                            logger.info(f"Deleted non-working proxy after exception: {resolved_proxy[:40]}")
                     except Exception as db_err:
-                        logger.warning(f"Failed to mark proxy failed: {db_err}")
+                        logger.warning(f"Failed to delete proxy: {db_err}")
 
                 result["error"] = run_err
                 if attempt == max_attempts - 1:

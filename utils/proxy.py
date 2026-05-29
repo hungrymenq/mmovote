@@ -220,7 +220,7 @@ def get_working_proxy_for_vote() -> Optional[str]:
                     if is_ok and not working_found:
                         working_found = (p_item, ms, ip, proto)
                     else:
-                        update_proxy_status(p_item["id"], "failed")
+                        delete_proxy(p_item["id"])
             
             if working_found:
                 p_item, ms, ip, proto = working_found
@@ -261,7 +261,7 @@ def get_working_proxy_for_vote() -> Optional[str]:
                 if is_ok and not working_found:
                     working_found = (p_item, ms, ip, proto)
                 else:
-                    update_proxy_status(p_item["id"], "failed")
+                    delete_proxy(p_item["id"])
         
         if working_found:
             p_item, ms, ip, proto = working_found
@@ -491,13 +491,13 @@ def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True
                     logger.warning(f"Failed to update proxy last_used: {ex}")
                 return resolved_proxy
             else:
-                logger.warning(f"Proxy failed ({resolved_proxy[:40]}), trying next...")
+                logger.warning(f"Proxy failed ({resolved_proxy[:40]}), deleting from database...")
                 try:
-                    from db.models import get_db, update_proxy_status
+                    from db.models import get_db, delete_proxy
                     conn = get_db()
                     row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                     if row:
-                        update_proxy_status(row["id"], "failed")
+                        delete_proxy(row["id"])
                 except Exception as ex:
                     logger.warning(f"Failed to mark proxy as failed in DB: {ex}")
                 resolved_proxy = None

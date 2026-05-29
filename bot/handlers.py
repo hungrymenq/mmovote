@@ -1506,9 +1506,13 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
     failed = 0
 
     def check_and_update(p):
+        from db.models import delete_proxy
         # Limit timeout to 5s to keep it snappy
         is_ok, ms, ip, _proto = check_proxy_http_bin(p["proxy"], timeout=5)
-        update_proxy_status(p["id"], "working" if is_ok else "failed", ms)
+        if is_ok:
+            update_proxy_status(p["id"], "working", ms)
+        else:
+            delete_proxy(p["id"])
         return is_ok
 
     loop = asyncio.get_running_loop()
