@@ -291,54 +291,80 @@ async def scheduled_vote():
     """Daily scheduled voting task"""
     logger.info("⏰ Starting scheduled daily voting...")
     
-    from db.models import get_active_accounts
-    accounts = get_active_accounts()
-    
-    if not accounts:
-        logger.info("No active accounts to vote — skipping scheduled task")
+    from bot import handlers
+    if handlers.voting_in_progress:
+        logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
         if bot_app:
-            from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
             from pyrogram.enums import ParseMode
-            keyboard = InlineKeyboardMarkup([
-                [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
-                [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
-            ])
             for admin_id in config.ADMIN_IDS:
                 try:
                     await bot_app.send_message(
                         admin_id,
-                        "⏰ **Ежедневное голосование пропущено**\n\nНет активных аккаунтов, готовых к голосованию на сегодня.",
-                        reply_markup=keyboard,
+                        "⏰ **Ежедневное голосование пропущено**\n\nВ данный момент уже запущено другое голосование.",
                         parse_mode=ParseMode.MARKDOWN
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to notify admin {admin_id}: {ex}")
         return
+
+    handlers.voting_in_progress = True
     
-    logger.info(f"Found {len(accounts)} accounts to vote")
-    
-    # Notify admins about start
-    if bot_app:
-        for admin_id in config.ADMIN_IDS:
-            try:
-                await bot_app.send_message(
-                    admin_id,
-                    f"⏰ **Запуск ежедневного голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            except Exception as ex:
-                logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
-    
-    engine = VoteEngine()
-    results = await asyncio.to_thread(engine.run_all_active)
-    
-    successful = sum(1 for r in results if r["success"])
-    failed = len(results) - successful
-    
-    add_log(0, "scheduled_vote_complete",
-            f"Voted {successful}/{len(results)} accounts")
-    
-    logger.info(f"⏰ Scheduled vote complete: {successful} OK, {failed} failed")
+    try:
+        from db.models import get_active_accounts
+        accounts = get_active_accounts()
+        
+        if not accounts:
+            logger.info("No active accounts to vote — skipping scheduled task")
+            if bot_app:
+                from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                from pyrogram.enums import ParseMode
+                keyboard = InlineKeyboardMarkup([
+                    [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
+                    [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
+                ])
+                for admin_id in config.ADMIN_IDS:
+                    try:
+                        await bot_app.send_message(
+                            admin_id,
+                            "⏰ **Ежедневное голосование пропущено**\n\nНет активных аккаунтов, готовых к голосованию на сегодня.",
+                            reply_markup=keyboard,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to notify admin {admin_id}: {ex}")
+            return
+        
+        logger.info(f"Found {len(accounts)} accounts to vote")
+        
+        # Notify admins about start
+        if bot_app:
+            from pyrogram.enums import ParseMode
+            for admin_id in config.ADMIN_IDS:
+                try:
+                    await bot_app.send_message(
+                        admin_id,
+                        f"⏰ **Запуск ежедневного голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except Exception as ex:
+                    logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
+        
+        engine = VoteEngine()
+        results = await asyncio.to_thread(
+            engine.run_all_active,
+            is_cancelled=lambda: not handlers.voting_in_progress
+        )
+        
+        successful = sum(1 for r in results if r["success"])
+        failed = len(results) - successful
+        
+        from db.models import add_log
+        add_log(0, "scheduled_vote_complete",
+                f"Voted {successful}/{len(results)} accounts")
+        
+        logger.info(f"⏰ Scheduled vote complete: {successful} OK, {failed} failed")
+    finally:
+        handlers.voting_in_progress = False
     
     # Notify admins about completion
     if bot_app:
@@ -366,8 +392,8 @@ async def scheduled_vote():
                 logger.warning(f"Failed to notify admin {admin_id} about completion: {ex}")
 
 
-async def verify_votes():
-    """Check unconfirmed votes (older than 55 min) using voter engine"""
+def verify_votes_sync():
+    """Check unconfirmed votes (older than 55 min) using voter engine (synchronous)"""
     from db.models import get_unconfirmed_votes, confirm_vote, get_db, add_log
     import re
     import os
@@ -408,7 +434,7 @@ async def verify_votes():
             engine._create_driver(proxy=proxy)
             
             if engine.login(email, password):
-                engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
+                engine._safe_get(f"{config.MMOTOP_URL}/users/votes")
                 engine._random_delay(4, 6)
                 
                 html = engine.driver.page_source
@@ -472,6 +498,12 @@ async def verify_votes():
             logger.error(f"Error background verifying for {email}: {ex}")
             
     conn.commit()
+
+
+async def verify_votes():
+    """Check unconfirmed votes (older than 55 min) using voter engine"""
+    await asyncio.to_thread(verify_votes_sync)
+
 
 
 def cleanup_old_screenshots():

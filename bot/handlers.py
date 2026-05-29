@@ -2207,6 +2207,38 @@ async def prompt_add_proxy(client: Client, callback: CallbackQuery):
     )
     await callback.answer()
 
+async def _clean_shutdown(client: Client):
+    """Cleanly stop Pyrogram client, APScheduler, and close SQLite database"""
+    logger.info("Initiating clean shutdown...")
+    # 1. Stop Pyrogram client
+    try:
+        await client.stop()
+        logger.info("Pyrogram client stopped")
+    except Exception as e:
+        logger.error(f"Error stopping Pyrogram client: {e}")
+        
+    # 2. Stop scheduler
+    try:
+        import main
+        if getattr(main, "scheduler", None) and main.scheduler.running:
+            main.scheduler.shutdown(wait=False)
+            logger.info("Scheduler shutdown")
+    except Exception as e:
+        logger.error(f"Error shutting down scheduler: {e}")
+
+    # 3. Close SQLite thread-local connections
+    try:
+        from db.models import _local
+        if hasattr(_local, "conn") and _local.conn is not None:
+            _local.conn.close()
+            _local.conn = None
+            logger.info("SQLite database connection closed")
+    except Exception as e:
+        logger.error(f"Error closing thread-local db: {e}")
+        
+    await asyncio.sleep(0.5)
+
+
 async def update_bot_from_github(client: Client, callback: CallbackQuery):
     """Pull from GitHub and auto-restart if new code was pulled"""
     await callback.message.edit_text("🔄 **Обновление бота...**", parse_mode=ParseMode.MARKDOWN)
@@ -2285,6 +2317,7 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
                     stderr=subprocess.DEVNULL,
                     cwd=project_root
                 )
+                await _clean_shutdown(client)
                 os._exit(0)
         else:
             text = f"❌ **Ошибка git pull**\n`{result.stderr[-300:]}`"
@@ -2316,6 +2349,7 @@ async def restart_bot(client: Client, callback: CallbackQuery):
 
     if os.name == "nt":
         # Windows restart logic: exit with code 5, telling run.bat to loop and restart
+        await _clean_shutdown(client)
         os._exit(5)
     else:
         # Linux/Termux restart logic
@@ -2327,7 +2361,8 @@ async def restart_bot(client: Client, callback: CallbackQuery):
             stderr=subprocess.DEVNULL,
             cwd=project_root
         )
-    os._exit(0)
+        await _clean_shutdown(client)
+        os._exit(0)
 
 
 # ─── HELP AND NAV ───

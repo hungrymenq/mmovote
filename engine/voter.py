@@ -242,11 +242,12 @@ class VoteEngine:
                     disable_gpu=True,
                     extension_dir=proxy_ext_dir,
                 )
-                driver.set_window_size(1280, 720)
                 self.driver = driver
+                driver.set_window_size(1280, 720)
                 return driver
             except Exception as ex:
                 logger.warning(f"Failed to launch authenticated proxy with custom extension: {ex}. Falling back to default...")
+                self.close()
 
         try:
             logger.info("Attempting to launch browser with SeleniumBase uc=True...")
@@ -266,6 +267,7 @@ class VoteEngine:
                 disable_gpu=True,
                 **({} if not sb_proxy else {"proxy": sb_proxy}),
             )
+            self.driver = driver
         except Exception as e:
             logger.warning(f"Failed to launch with SeleniumBase uc=True: {e}. Trying SeleniumBase uc=False...")
             try:
@@ -285,6 +287,7 @@ class VoteEngine:
                     disable_gpu=True,
                     **({} if not sb_proxy else {"proxy": sb_proxy}),
                 )
+                self.driver = driver
             except Exception as e2:
                 logger.warning(f"Failed to launch with SeleniumBase uc=False: {e2}. Falling back to standard selenium.webdriver.Chrome...")
                 from selenium import webdriver
@@ -328,6 +331,7 @@ class VoteEngine:
                     service = Service()
 
                 driver = webdriver.Chrome(service=service, options=chrome_options)
+                self.driver = driver
                 
                 # Execute CDP command to disable navigator.webdriver property
                 try:
@@ -337,9 +341,55 @@ class VoteEngine:
                 except Exception as cdpe:
                     logger.warning(f"Failed to execute stealth CDP command: {cdpe}")
 
-        driver.set_window_size(1280, 720)
-        self.driver = driver
-        return driver
+        try:
+            self.driver.set_window_size(1280, 720)
+            return self.driver
+        except Exception as se:
+            logger.error(f"Failed to set window size: {se}")
+            self.close()
+            raise se
+
+    def _safe_get(self, url, max_retries=3, delay_base=2):
+        """Navigate to a URL with retries on network/502/503/504/Cloudflare block errors"""
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"Navigating to {url} (attempt {attempt + 1}/{max_retries})...")
+                self.driver.get(url)
+                self._random_delay(delay_base, delay_base + 2)
+                
+                # Check for temporary server errors
+                title = (self.driver.title or "").lower()
+                source = (self.driver.page_source or "").lower()
+                
+                is_error = False
+                if "502 bad gateway" in title or "502 bad gateway" in source:
+                    is_error = True
+                    logger.warning("502 Bad Gateway detected!")
+                elif "503 service" in title or "503 service" in source:
+                    is_error = True
+                    logger.warning("503 Service Unavailable detected!")
+                elif "504 gateway" in title or "504 gateway" in source:
+                    is_error = True
+                    logger.warning("504 Gateway Timeout detected!")
+                elif "error 52" in title or "error 52" in source:
+                    is_error = True
+                    logger.warning("Cloudflare 5xx Error detected!")
+                
+                if not is_error:
+                    return True
+                
+            except Exception as e:
+                logger.warning(f"Error loading page {url} on attempt {attempt + 1}: {e}")
+            
+            sleep_time = delay_base * (2 ** attempt) + random.uniform(0.5, 1.5)
+            logger.info(f"Retrying page load in {sleep_time:.1f}s...")
+            time.sleep(sleep_time)
+            
+        try:
+            self.driver.get(url)
+        except:
+            pass
+        return False
 
     def _random_delay(self, min_s: float = 1.0, max_s: float = 3.0):
         """Human-like random delay"""
@@ -479,11 +529,23 @@ class VoteEngine:
 
     def _solve_turnstile(self) -> bool:
         """
-        Click Cloudflare Turnstile checkbox if present.
-        Sometimes it appears, sometimes not — just click it.
+        Click Cloudflare Turnstile checkbox if present and verify the token.
+        Returns True if solved/not needed, False if present but unsolved.
         """
         try:
-            # Try to find Turnstile iframe
+            # 1. Check if Turnstile is already solved
+            try:
+                token = self.driver.execute_script(
+                    "return (document.getElementsByName('cf-turnstile-response')[0] || {}).value || "
+                    "(document.getElementsByName('g-recaptcha-response')[0] || {}).value || '';"
+                )
+                if token:
+                    logger.info("✅ Turnstile already solved (token present)")
+                    return True
+            except Exception as e:
+                logger.debug(f"Error pre-checking Turnstile token: {e}")
+
+            # 2. Check if Turnstile iframe or container is present
             iframes = self.driver.find_elements(
                 By.CSS_SELECTOR,
                 "iframe[src*='challenges.cloudflare.com'], "
@@ -491,78 +553,97 @@ class VoteEngine:
                 "iframe[id^='cf-chl-widget-']"
             )
 
-            if not iframes:
-                # Try the Turnstile widget container
-                try:
-                    turnstile = self.driver.find_element(
-                        By.CSS_SELECTOR, ".cf-turnstile, [data-sitekey]"
-                    )
-                    if turnstile:
-                        # Click the widget area
-                        self.driver.execute_script(
-                            "arguments[0].scrollIntoView(true);", turnstile
-                        )
-                        self._random_delay(0.5, 1)
-                        # Switch to iframe if it exists within
-                        inner_iframes = turnstile.find_elements(By.TAG_NAME, "iframe")
-                        if inner_iframes:
-                            self.driver.switch_to.frame(inner_iframes[0])
-                            self._random_delay(0.3, 0.7)
-                            # Click the checkbox
-                            checkbox = WebDriverWait(self.driver, 15).until(
-                                EC.element_to_be_clickable(
-                                    (By.CSS_SELECTOR, 
-                                     "[aria-label*='challenge'], "
-                                     "#challenge-stage .ctp-checkbox-label, "
-                                     "label[for='checkbox']")
-                                )
-                            )
-                            self.driver.execute_script(
-                                "arguments[0].click();", checkbox
-                            )
-                            self.driver.switch_to.default_content()
-                            logger.info("✅ Turnstile clicked via switching to iframe")
-                            self._random_delay(1, 2)
-                            return True
-                except:
-                    pass
+            turnstile_container = None
+            try:
+                turnstile_container = self.driver.find_element(
+                    By.CSS_SELECTOR, ".cf-turnstile, [data-sitekey]"
+                )
+            except:
+                pass
 
-                logger.info("No Turnstile found on page — continuing")
+            if not iframes and not turnstile_container:
+                logger.info("No Turnstile widget found on page — continuing")
                 return True
 
-            # Found iframes directly
-            for iframe in iframes:
-                try:
-                    self.driver.switch_to.frame(iframe)
-                    self._random_delay(0.5, 1)
-                    checkbox = WebDriverWait(self.driver, 15).until(
-                        EC.element_to_be_clickable(
-                            (By.CSS_SELECTOR, 
-                             "[aria-label*='challenge'], "
-                             "#challenge-stage .ctp-checkbox-label")
+            # 3. If Turnstile is present, click it
+            clicked = False
+            if iframes:
+                for iframe in iframes:
+                    try:
+                        self.driver.switch_to.frame(iframe)
+                        self._random_delay(0.5, 1.0)
+                        checkbox = WebDriverWait(self.driver, 10).until(
+                            EC.element_to_be_clickable(
+                                (By.CSS_SELECTOR, 
+                                 "[aria-label*='challenge'], "
+                                 "#challenge-stage .ctp-checkbox-label, "
+                                 "label[for='checkbox']")
+                            )
                         )
+                        self.driver.execute_script("arguments[0].click();", checkbox)
+                        self.driver.switch_to.default_content()
+                        logger.info("✅ Turnstile checkbox clicked in iframe")
+                        clicked = True
+                        break
+                    except Exception as fe:
+                        logger.debug(f"Failed clicking Turnstile inside iframe: {fe}")
+                        self.driver.switch_to.default_content()
+            
+            if not clicked and turnstile_container:
+                try:
+                    self.driver.execute_script(
+                        "arguments[0].scrollIntoView({block: 'center'});", turnstile_container
                     )
-                    self.driver.execute_script("arguments[0].click();", checkbox)
+                    self._random_delay(0.5, 1.0)
+                    inner_iframes = turnstile_container.find_elements(By.TAG_NAME, "iframe")
+                    if inner_iframes:
+                        self.driver.switch_to.frame(inner_iframes[0])
+                        self._random_delay(0.3, 0.7)
+                        checkbox = WebDriverWait(self.driver, 10).until(
+                            EC.element_to_be_clickable(
+                                (By.CSS_SELECTOR, 
+                                 "[aria-label*='challenge'], "
+                                 "#challenge-stage .ctp-checkbox-label, "
+                                 "label[for='checkbox']")
+                            )
+                        )
+                        self.driver.execute_script("arguments[0].click();", checkbox)
+                        self.driver.switch_to.default_content()
+                        logger.info("✅ Turnstile clicked via inner iframe")
+                        clicked = True
+                except Exception as ce:
+                    logger.debug(f"Failed clicking Turnstile container: {ce}")
                     self.driver.switch_to.default_content()
-                    logger.info("✅ Turnstile checkbox clicked in iframe")
-                    self._random_delay(1, 2)
-                    return True
-                except:
-                    self.driver.switch_to.default_content()
-                    continue
-                return True  # Turnstile not present = not needed
+
+            # 4. Poll for the solved token
+            logger.info("Waiting for Turnstile response token...")
+            for attempt in range(15):
+                try:
+                    token = self.driver.execute_script(
+                        "return (document.getElementsByName('cf-turnstile-response')[0] || {}).value || "
+                        "(document.getElementsByName('g-recaptcha-response')[0] || {}).value || '';"
+                    )
+                    if token:
+                        logger.info("✅ Turnstile verified solved (token found)")
+                        self._random_delay(1.0, 2.0)
+                        return True
+                except Exception as te:
+                    logger.debug(f"Error checking Turnstile token: {te}")
+                self._random_delay(1.0, 1.0)
+
+            logger.warning("❌ Turnstile verification failed: token not found after waiting")
+            return False
 
         except Exception as e:
-            logger.warning(f"Turnstile handling error (non-critical): {e}")
-            return True
+            logger.warning(f"Turnstile handling error: {e}")
+            return False
 
     def login(self, email: str, password: str) -> bool:
         """Log in to all.mmotop.ru"""
         self.last_login_error = ""
         try:
             logger.info(f"Logging in: {email}")
-            self.driver.get(self.login_url)
-            self._random_delay(2, 4)
+            self._safe_get(self.login_url, max_retries=3, delay_base=2)
 
             # Check for Cloudflare direct block
             if "Just a moment..." in self.driver.title or "Cloudflare" in self.driver.title:
@@ -652,8 +733,7 @@ class VoteEngine:
         try:
             # Navigate to vote page
             logger.info(f"Navigating to vote page: {self.server_url}")
-            self.driver.get(self.server_url)
-            self._random_delay(3, 5)
+            self._safe_get(self.server_url, max_retries=3, delay_base=3)
 
             # Check if redirected to profile (means account is not activated)
             if "/profile" in self.driver.current_url:
@@ -861,8 +941,7 @@ class VoteEngine:
     def logout(self):
         """Log out from the site"""
         try:
-            self.driver.get(f"{config.MMOTOP_URL}/users/sign_out")
-            self._random_delay(2, 3)
+            self._safe_get(f"{config.MMOTOP_URL}/users/sign_out", max_retries=2, delay_base=2)
             logger.info("✅ Logged out")
         except Exception as e:
             logger.warning(f"Logout error (non-critical): {e}")
@@ -1057,7 +1136,7 @@ class VoteEngine:
 
         return result
 
-    def run_all_active(self) -> list[dict]:
+    def run_all_active(self, is_cancelled = None) -> list[dict]:
         """
         Run voting for all active accounts sequentially.
         Each account gets its own proxy (auto-assigned) and browser session.
@@ -1071,10 +1150,25 @@ class VoteEngine:
 
         results = []
         for account in accounts:
+            if is_cancelled and is_cancelled():
+                logger.info("Voting run cancelled by user/admin, aborting loop...")
+                break
+
             # Add delay between accounts (human-like)
             delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
             logger.info(f"Waiting {delay}s before next account...")
-            time.sleep(delay)
+            
+            # Sleep in small chunks to support responsive cancellation
+            sleep_elapsed = 0
+            while sleep_elapsed < delay:
+                if is_cancelled and is_cancelled():
+                    break
+                time.sleep(1)
+                sleep_elapsed += 1
+                
+            if is_cancelled and is_cancelled():
+                logger.info("Voting run cancelled by user/admin, aborting loop...")
+                break
 
             # Run vote
             result = self.run_account(
@@ -1082,6 +1176,7 @@ class VoteEngine:
                 password=account["password"],
                 nickname=account.get("nickname", ""),
                 proxy=account.get("proxy", ""),
+                is_cancelled=is_cancelled,
             )
 
             # Save to DB
