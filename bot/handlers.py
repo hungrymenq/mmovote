@@ -37,8 +37,12 @@ from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update
 logger = logging.getLogger("mmovote.bot")
 
 # Patch CallbackQuery.answer to globally prevent crashes if queries expire or are already answered
+# and patch Message.edit_text / Client.edit_message_text to ignore MessageNotModified errors
 try:
-    from pyrogram.errors import QueryIdInvalid
+    from pyrogram.errors import QueryIdInvalid, MessageNotModified
+    from pyrogram.types import Message
+    from pyrogram import Client
+    
     _original_callback_answer = CallbackQuery.answer
     async def _safe_callback_answer(self, *args, **kwargs):
         try:
@@ -48,8 +52,25 @@ try:
         except Exception as e:
             logger.warning(f"Failed to answer callback query: {e}")
     CallbackQuery.answer = _safe_callback_answer
+
+    _original_edit_text = Message.edit_text
+    async def _safe_edit_text(self, *args, **kwargs):
+        try:
+            return await _original_edit_text(self, *args, **kwargs)
+        except MessageNotModified:
+            return self
+    Message.edit_text = _safe_edit_text
+
+    _original_client_edit_text = Client.edit_message_text
+    async def _safe_client_edit_text(self, *args, **kwargs):
+        try:
+            return await _original_client_edit_text(self, *args, **kwargs)
+        except MessageNotModified:
+            return True
+    Client.edit_message_text = _safe_client_edit_text
+
 except Exception as patch_err:
-    logger.error(f"Failed to patch CallbackQuery.answer: {patch_err}")
+    logger.error(f"Failed to patch Pyrogram methods: {patch_err}")
 
 voting_in_progress = False
 voting_results = []
