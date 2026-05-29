@@ -52,7 +52,9 @@ load_dotenv()
 import config
 from db.models import init_db, add_log
 from bot.handlers import create_app, setup_handlers
-from engine.voter import VoteEngine
+# Create required directories before setup
+os.makedirs("logs", exist_ok=True)
+os.makedirs("screenshots", exist_ok=True)
 
 # Setup logging
 logging.basicConfig(

@@ -183,19 +183,62 @@ class VoteEngine:
                 distance = bg_width - slider_width + 10  # Ensure we drag all the way to the end (overdrag is clamped by the widget)
 
                 # Perform drag with human-like motion in a single continuous action chain
-                actions = ActionChains(self.driver)
-                actions.click_and_hold(slider)
+                if attempt == 0:
+                    logger.info("Solving QapTcha slider via Selenium ActionChains...")
+                    actions = ActionChains(self.driver)
+                    actions.click_and_hold(slider)
 
-                # Move in steps (human-like)
-                steps = random.randint(6, 12)
-                step_size = distance / steps
-                for i in range(steps):
-                    offset = step_size + random.uniform(-2, 2)
-                    actions.move_by_offset(offset, random.uniform(-1, 1))
+                    # Move in steps (human-like)
+                    steps = random.randint(6, 12)
+                    step_size = distance / steps
+                    for i in range(steps):
+                        offset = step_size + random.uniform(-2, 2)
+                        actions.move_by_offset(offset, random.uniform(-1, 1))
 
-                # Release the mouse at the end
-                actions.release()
-                actions.perform()
+                    # Release the mouse at the end
+                    actions.release()
+                    actions.perform()
+                else:
+                    logger.info("Solving QapTcha slider via JavaScript fallback (simulated mouse events)...")
+                    self.driver.execute_script("""
+                        var slider = arguments[0];
+                        var distance = arguments[1];
+                        var rect = slider.getBoundingClientRect();
+                        var startX = rect.left + rect.width / 2;
+                        var startY = rect.top + rect.height / 2;
+                        
+                        var mousedown = new MouseEvent('mousedown', {
+                            bubbles: true,
+                            cancelable: true,
+                            view: window,
+                            clientX: startX,
+                            clientY: startY
+                        });
+                        slider.dispatchEvent(mousedown);
+                        
+                        var steps = 10;
+                        var currentX = startX;
+                        for (var i = 1; i <= steps; i++) {
+                            currentX = startX + (distance * (i / steps));
+                            var mousemove = new MouseEvent('mousemove', {
+                                bubbles: true,
+                                cancelable: true,
+                                view: window,
+                                clientX: currentX,
+                                clientY: startY
+                            });
+                            document.dispatchEvent(mousemove);
+                        }
+                        
+                        var mouseup = new MouseEvent('mouseup', {
+                            bubbles: true,
+                            cancelable: true,
+                            view: window,
+                            clientX: currentX,
+                            clientY: startY
+                        });
+                        document.dispatchEvent(mouseup);
+                    """, slider, distance)
 
                 # Wait for QapTcha to unlock (hidden field gets populated)
                 time.sleep(1.5)
@@ -232,7 +275,7 @@ class VoteEngine:
                 By.CSS_SELECTOR,
                 "iframe[src*='challenges.cloudflare.com'], "
                 "iframe[src*='turnstile'], "
-                "#cf-chl-widget-*"
+                "iframe[id^='cf-chl-widget-']"
             )
 
             if not iframes:
