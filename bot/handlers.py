@@ -1854,7 +1854,8 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
             password=account["password"],
             nickname=account.get("nickname", ""),
             proxy=account.get("proxy", ""),
-            take_screenshot=False
+            take_screenshot=False,
+            is_cancelled=lambda: not voting_in_progress
         )
 
         if result["success"]:

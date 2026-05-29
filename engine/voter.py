@@ -633,7 +633,8 @@ class VoteEngine:
 
     def run_account(self, email: str, password: str, nickname: str,
                     proxy: str = "", take_screenshot: bool = False,
-                    force_proxy_check: bool = True) -> dict:
+                    force_proxy_check: bool = True,
+                    is_cancelled = None) -> dict:
         """
         Complete voting cycle for one account.
         - Checks proxy first (if provided or assigned)
@@ -650,6 +651,11 @@ class VoteEngine:
         from db.models import update_proxy_status
 
         for attempt in range(max_attempts):
+            if is_cancelled and is_cancelled():
+                logger.info("Voting cancelled by user, aborting retries")
+                result["error"] = "Отменено пользователем"
+                return result
+
             resolved_proxy = ""
             if config.USE_PROXY:
                 # Determine proxy to check
@@ -685,6 +691,11 @@ class VoteEngine:
             logger.info(f"Using proxy (attempt {attempt + 1}/{max_attempts}): {resolved_proxy[:40] if resolved_proxy else 'direct'}")
 
             try:
+                if is_cancelled and is_cancelled():
+                    logger.info("Voting cancelled by user, aborting before browser creation")
+                    result["error"] = "Отменено пользователем"
+                    return result
+
                 logger.info(f"=== Starting vote attempt {attempt + 1} for {email} ===")
 
                 # Create browser WITH verified proxy
@@ -735,6 +746,12 @@ class VoteEngine:
                     continue
 
                 # Vote (no screenshot by default)
+                if is_cancelled and is_cancelled():
+                    logger.info("Voting cancelled by user, aborting before vote")
+                    self.close()
+                    result["error"] = "Отменено пользователем"
+                    return result
+
                 vote_res = self.vote(nickname, take_screenshot=take_screenshot)
                 if not vote_res["success"]:
                     vote_err = vote_res.get("error", "Vote failed")
