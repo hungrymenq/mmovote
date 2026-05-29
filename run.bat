@@ -53,12 +53,22 @@ if not exist .env (
     exit /b 0
 )
 
+:loop
 echo [INFO] Starting MMOVote Bot...
 echo =========================================
 python main.py
-if errorlevel 1 (
-    echo.
-    echo [WARNING] Bot exited with error.
-)
+set EXIT_CODE=%ERRORLEVEL%
 echo =========================================
+
+if %EXIT_CODE% equ 5 (
+    echo [INFO] Restarting bot in the same window...
+    echo =========================================
+    timeout /t 1 /nobreak > nul
+    goto loop
+)
+
+if %EXIT_CODE% neq 0 (
+    echo.
+    echo [WARNING] Bot exited with error (Code: %EXIT_CODE%).
+)
 pause
