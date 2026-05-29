@@ -441,6 +441,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "prompt_scrape_sources": prompt_scrape_sources,
         "scrape_proxies": handle_scrape_proxies,
         "check_all_proxies": handle_check_all_proxies,
+        "check_new_proxies": handle_check_all_proxies,
+        "check_working_proxies": handle_check_all_proxies,
         "delete_account": prompt_delete_account,
         "edit_account": prompt_edit_account,
         "assign_proxy": prompt_assign_proxy,
@@ -468,10 +470,7 @@ async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup
     accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
     is_adm = await is_admin_user(user_id)
 
-    text = (
-        f"👤 **Личный Кабинет Пользователя**\n\n"
-        f"💡 **Полезно:** Вы можете получить до 10 бесплатных прокси на [Webshare.io](https://www.webshare.io/) и привязать их в разделе Личный прокси.\n\n"
-    )
+    text = f"👤 **Личный Кабинет Пользователя**\n\n"
 
     if not accounts:
         text += (
@@ -1467,7 +1466,8 @@ async def show_admin_proxies(client: Client, callback: CallbackQuery):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("➕ Добавить прокси", callback_data="add_proxy"),
          InlineKeyboardButton("🌍 Спарсить бесплатные", callback_data="prompt_scrape_sources")],
-        [InlineKeyboardButton("🔄 Проверить все", callback_data="check_all_proxies")],
+        [InlineKeyboardButton("🔄 Проверить новые/сбои", callback_data="check_new_proxies"),
+         InlineKeyboardButton("🔄 Перепроверить рабочие", callback_data="check_working_proxies")],
         [InlineKeyboardButton("🗑 Удалить нерабочие", callback_data="delete_failed_proxies"),
          InlineKeyboardButton("🗑 Удалить все", callback_data="delete_all_proxies")],
         [InlineKeyboardButton("◀ Назад в меню", callback_data="admin_panel")],
@@ -1566,11 +1566,18 @@ async def handle_scrape_proxies(client: Client, callback: CallbackQuery):
 
 
 async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
-    """Test all untested/failed proxies concurrently with live progress updates"""
-    proxies = get_proxies("untested") + get_proxies("failed")
+    """Test proxies concurrently with live progress updates"""
+    data = callback.data
+    if data == "check_working_proxies":
+        proxies = get_proxies("working")
+        proxy_type_label = "рабочих"
+    else:  # check_new_proxies or check_all_proxies
+        proxies = get_proxies("untested") + get_proxies("failed")
+        proxy_type_label = "непроверенных/нерабочих"
+
     if not proxies:
         await callback.message.edit_text(
-            "🔌 **Нет прокси для проверки.**\nВсе прокси уже проверены и работают.",
+            f"🔌 **Нет прокси для проверки.**\nВсе прокси с типом «{proxy_type_label}» отсутствуют или уже проверены.",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("🔌 К прокси", callback_data="admin_proxies")
             ]]),
