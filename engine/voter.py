@@ -212,11 +212,14 @@ class VoteEngine:
                             cancelable: true,
                             view: window,
                             clientX: startX,
-                            clientY: startY
+                            clientY: startY,
+                            button: 0,
+                            buttons: 1
                         });
+                        Object.defineProperty(mousedown, 'which', { get: function() { return 1; } });
                         slider.dispatchEvent(mousedown);
                         
-                        var steps = 10;
+                        var steps = 15;
                         var currentX = startX;
                         for (var i = 1; i <= steps; i++) {
                             currentX = startX + (distance * (i / steps));
@@ -225,8 +228,11 @@ class VoteEngine:
                                 cancelable: true,
                                 view: window,
                                 clientX: currentX,
-                                clientY: startY
+                                clientY: startY,
+                                button: 0,
+                                buttons: 1
                             });
+                            Object.defineProperty(mousemove, 'which', { get: function() { return 1; } });
                             document.dispatchEvent(mousemove);
                         }
                         
@@ -235,8 +241,11 @@ class VoteEngine:
                             cancelable: true,
                             view: window,
                             clientX: currentX,
-                            clientY: startY
+                            clientY: startY,
+                            button: 0,
+                            buttons: 1
                         });
+                        Object.defineProperty(mouseup, 'which', { get: function() { return 1; } });
                         document.dispatchEvent(mouseup);
                     """, slider, distance)
 
