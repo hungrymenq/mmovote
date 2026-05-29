@@ -205,6 +205,88 @@ async def pre_vote_proxy_check():
                 logger.warning(f"Failed to notify admin {admin_id} about proxies: {ex}")
 
 
+async def pre_vote_accounts_proxy_check():
+    """
+    Check all personal proxies assigned to accounts 15 minutes before voting.
+    If a proxy is dead, delete/clear it from the account, assign a new working proxy from the DB,
+    and notify the account owner.
+    """
+    global bot_app
+    logger.info("⏰ Starting scheduled pre-vote accounts proxy check...")
+    
+    from db.models import get_all_accounts, get_db
+    from utils.proxy import check_proxy, get_working_proxy_for_vote, assign_proxy_to_account
+    from pyrogram.enums import ParseMode
+    
+    accounts = get_all_accounts()
+    conn = get_db()
+    
+    replaced_count = 0
+    for acc in accounts:
+        # Check only active accounts that have a custom proxy assigned
+        if acc.get("status") == "active" and acc.get("proxy"):
+            proxy_str = acc["proxy"]
+            logger.info(f"Checking personal proxy for account {acc['email']}: {proxy_str[:40]}...")
+            
+            is_ok, ms, ip, proto = check_proxy(proxy_str, timeout=8)
+            if is_ok:
+                logger.info(f"✅ Personal proxy for {acc['email']} is OK ({ms}ms)")
+            else:
+                logger.warning(f"❌ Personal proxy for {acc['email']} failed verification! Releasing and replacing...")
+                
+                # Clear the failed proxy from the database (both from proxies pool if it exists there, and from the account)
+                try:
+                    conn.execute("DELETE FROM proxies WHERE proxy=?", (proxy_str,))
+                    conn.commit()
+                except Exception as db_ex:
+                    logger.debug(f"Could not delete proxy from pool: {db_ex}")
+                
+                # Fetch a new working proxy from the pool
+                new_proxy = get_working_proxy_for_vote()
+                if new_proxy:
+                    assign_proxy_to_account(acc["id"], new_proxy)
+                    logger.info(f"🔄 Reassigned account {acc['email']} to new working proxy: {new_proxy[:40]}")
+                    replaced_count += 1
+                    
+                    # Notify the user
+                    if bot_app and acc.get("owner_tg_id"):
+                        try:
+                            notify_text = (
+                                f"⚠️ **Внимание!** Ваш личный прокси для аккаунта `{acc['email']}` не работает.\n"
+                                f"Он был автоматически заменен на рабочий прокси из базы данных бота.\n\n"
+                                f"🌐 **Новый прокси:** `{new_proxy}`"
+                            )
+                            await bot_app.send_message(
+                                chat_id=acc["owner_tg_id"],
+                                text=notify_text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        except Exception as notify_ex:
+                            logger.warning(f"Failed to notify owner {acc['owner_tg_id']}: {notify_ex}")
+                else:
+                    # Clear/delete the proxy from account anyway so it falls back to direct or gets another one later
+                    conn.execute("UPDATE accounts SET proxy='' WHERE id=?", (acc["id"],))
+                    conn.commit()
+                    logger.warning(f"⚠️ No working proxy available in DB to replace failed proxy for {acc['email']}. Cleared proxy setting.")
+                    
+                    # Notify the user that proxy failed and was cleared
+                    if bot_app and acc.get("owner_tg_id"):
+                        try:
+                            notify_text = (
+                                f"⚠️ **Внимание!** Ваш личный прокси для аккаунта `{acc['email']}` не работает.\n"
+                                f"Рабочих прокси для замены в базе данных не обнаружено. Настройки прокси сброшены (будут использоваться бесплатные)."
+                            )
+                            await bot_app.send_message(
+                                chat_id=acc["owner_tg_id"],
+                                text=notify_text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        except Exception as notify_ex:
+                            logger.warning(f"Failed to notify owner {acc['owner_tg_id']}: {notify_ex}")
+                            
+    logger.info(f"⏰ Pre-vote accounts proxy check complete. Replaced {replaced_count} failing proxies.")
+
+
 async def scheduled_vote():
     """Daily scheduled voting task"""
     logger.info("⏰ Starting scheduled daily voting...")
@@ -461,6 +543,15 @@ def reschedule_voting_jobs():
         if pre_hour < 0:
             pre_hour += 24
 
+    # Calculate pre-vote accounts proxy check time (15 min before)
+    acc_check_hour = vote_hour
+    acc_check_minute = vote_minute - 15
+    if acc_check_minute < 0:
+        acc_check_minute += 60
+        acc_check_hour -= 1
+        if acc_check_hour < 0:
+            acc_check_hour += 24
+
     # Calculate screenshot cleanup time (1 hour after)
     cleanup_hour = (vote_hour + 1) % 24
     cleanup_minute = vote_minute
@@ -474,6 +565,16 @@ def reschedule_voting_jobs():
         logger.info(f"Rescheduled pre_vote_proxy_check to {pre_hour:02d}:{pre_minute:02d} MSK")
     except Exception as e:
         logger.error(f"Error rescheduling pre_vote_proxy_check: {e}")
+        success = False
+
+    try:
+        scheduler.reschedule_job(
+            "pre_vote_accounts_proxy_check",
+            trigger=CronTrigger(hour=acc_check_hour, minute=acc_check_minute, timezone=msk_tz)
+        )
+        logger.info(f"Rescheduled pre_vote_accounts_proxy_check to {acc_check_hour:02d}:{acc_check_minute:02d} MSK")
+    except Exception as e:
+        logger.error(f"Error rescheduling pre_vote_accounts_proxy_check: {e}")
         success = False
 
     try:
@@ -550,6 +651,25 @@ async def start_bot_async():
         misfire_grace_time=1800,  # 30 min grace time
     )
     
+    # Calculate pre-vote accounts proxy check time (15 min before)
+    acc_check_hour = vote_hour
+    acc_check_minute = vote_minute - 15
+    if acc_check_minute < 0:
+        acc_check_minute += 60
+        acc_check_hour -= 1
+        if acc_check_hour < 0:
+            acc_check_hour += 24
+            
+    # Schedule pre-vote accounts proxy check
+    scheduler.add_job(
+        pre_vote_accounts_proxy_check,
+        CronTrigger(hour=acc_check_hour, minute=acc_check_minute, timezone=msk_tz),
+        id="pre_vote_accounts_proxy_check",
+        name="Pre-vote accounts proxy check task",
+        replace_existing=True,
+        misfire_grace_time=900,  # 15 min grace time
+    )
+    
     # Schedule daily voting
     scheduler.add_job(
         scheduled_vote,
@@ -571,7 +691,7 @@ async def start_bot_async():
     )
     
     scheduler.start()
-    logger.info(f"✅ Scheduler started (pre-check {pre_hour:02d}:{pre_minute:02d} MSK, daily voting {vote_hour:02d}:{vote_minute:02d} MSK, cleanup {cleanup_hour:02d}:{cleanup_minute:02d} MSK)")
+    logger.info(f"✅ Scheduler started (pre-check {pre_hour:02d}:{pre_minute:02d} MSK, acc-check {acc_check_hour:02d}:{acc_check_minute:02d} MSK, daily voting {vote_hour:02d}:{vote_minute:02d} MSK, cleanup {cleanup_hour:02d}:{cleanup_minute:02d} MSK)")
     
     # Start bot client
     logger.info("🤖 Bot starting...")

@@ -468,7 +468,10 @@ async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup
     accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
     is_adm = await is_admin_user(user_id)
 
-    text = f"👤 **Личный Кабинет Пользователя**\n\n"
+    text = (
+        f"👤 **Личный Кабинет Пользователя**\n\n"
+        f"💡 **Полезно:** Вы можете получить до 10 бесплатных прокси на [Webshare.io](https://www.webshare.io/) и привязать их в разделе Личный прокси.\n\n"
+    )
 
     if not accounts:
         text += (
@@ -970,20 +973,30 @@ async def prompt_user_proxy_menu(client: Client, callback: CallbackQuery):
         await callback.answer("У вас нет аккаунтов для настройки прокси", show_alert=True)
         return
 
+    # Enable edit status so the bot listens for proxy input
+    set_setting(f"edit_user_{user_id}", "1")
+
     text = "⚙️ **Настройка личных прокси**\n\n"
-    text += "Вы можете привязать свой прокси к каждому аккаунту.\n\n"
+    text += (
+        "💡 **Полезно:** Вы можете получить до 10 бесплатных прокси на [Webshare.io](https://www.webshare.io/) и привязать их сюда.\n\n"
+        "Вы можете привязать свой прокси к каждому аккаунту.\n\n"
+    )
     text += "**Ваши аккаунты:**\n"
     for i, acc in enumerate(accounts, 1):
         pr = acc.get("proxy") or "бесплатные прокси бота"
         text += f"`{i}.` {acc['email']} (Ник: `{acc['nickname']}`) — прокси: `{pr}`\n"
 
     text += (
-        "\n**Чтобы привязать/изменить прокси, отправьте сообщение:**\n"
+        "\n**Чтобы привязать/изменить прокси для конкретного аккаунта, отправьте:**\n"
         "`НОМЕР:4:прокси`\n"
         "*(Например: `1:4:socks5://user:pass@12.34.56.78:1080`)*\n\n"
-        "**Чтобы сбросить прокси и использовать бесплатные, отправьте:**\n"
-        "`НОМЕР:4:delete`\n"
-        "*(Например: `1:4:delete`)*"
+        "**Чтобы сбросить прокси и использовать бесплатные:**\n"
+        "`НОМЕР:4:delete`\n\n"
+        "**Чтобы загрузить прокси списком (каждый с новой строки):**\n"
+        "Отправьте список прокси, и они автоматически распределятся по вашим аккаунтам по порядку.\n"
+        "*(Пример списка:\n"
+        "`socks5://user:pass@1.1.1.1:1080`\n"
+        "`socks5://user:pass@2.2.2.2:1080`)*"
     )
 
     keyboard = InlineKeyboardMarkup([[
@@ -1063,6 +1076,58 @@ async def prompt_edit_my_account(client: Client, callback: CallbackQuery):
 async def handle_user_edit_account(client: Client, message: Message, user_id: int, text: str):
     """Handle user edit: `1:пароль:newpass` or `1:ник:NewNick` or `1:всё:newpass:NewNick`"""
     from db.models import get_db
+
+    # Check if the message is a list of proxies (or a single proxy text without number prefix)
+    from utils.proxy import parse_proxy
+    lines = [line.strip() for line in text.split('\n') if line.strip()]
+    parsed_proxies = []
+    for line in lines:
+        parsed = parse_proxy(line)
+        if parsed:
+            parsed_proxies.append(parsed["str"])
+
+    is_proxy_list = False
+    if parsed_proxies:
+        first_line_parts = lines[0].split(':')
+        if not (len(first_line_parts) >= 2 and first_line_parts[0].strip().isdigit() and len(first_line_parts[0].strip()) <= 3):
+            is_proxy_list = True
+
+    if is_proxy_list:
+        user_accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+        if not user_accounts:
+            await message.reply(
+                "❌ **У вас нет привязанных аккаунтов**, чтобы назначить личные прокси.",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("🏠 В личный кабинет", callback_data="user_cabinet")]
+                ]),
+                parse_mode=ParseMode.MARKDOWN
+            )
+            return
+
+        from utils.proxy import assign_proxy_to_account
+        assigned_count = 0
+        for idx, p_str in enumerate(parsed_proxies):
+            if idx < len(user_accounts):
+                acc = user_accounts[idx]
+                assign_proxy_to_account(acc["id"], p_str)
+                assigned_count += 1
+
+        reply_msg = (
+            f"🔌 **Пакетный импорт личных прокси завершен**\n\n"
+            f"✅ Успешно привязано прокси: `{assigned_count}` (к `{assigned_count}` из `{len(user_accounts)}` ваших аккаунтов).\n"
+        )
+        if len(parsed_proxies) > assigned_count:
+            unused = len(parsed_proxies) - assigned_count
+            reply_msg += f"⚠️ `{unused}` прокси остались неиспользованными, так как у вас всего `{len(user_accounts)}` аккаунтов.\n"
+
+        await message.reply(
+            reply_msg,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("👤 В личный кабинет", callback_data="user_cabinet")]
+            ]),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
 
     if ":" not in text:
         await message.reply(
@@ -2373,8 +2438,15 @@ async def handle_text_message(client: Client, message: Message):
     # Check if user is editing their own accounts
     edit_status = get_setting(f"edit_user_{user_id}", "")
     if edit_status == "1":
-        # If it looks like adding a new account (contains @ and :), bypass edit and clear state
-        if "@" in text and ":" in text and not text.split(":")[0].strip().isdigit():
+        # Check if it looks like adding a new account (email:password)
+        first_line = text.split('\n')[0].strip()
+        parts = first_line.split(':')
+        is_add_account = (
+            len(parts) >= 2
+            and "@" in parts[0]
+            and not any(parts[0].lower().startswith(p) for p in ["http", "https", "socks4", "socks5"])
+        )
+        if is_add_account:
             set_setting(f"edit_user_{user_id}", "")
             # Fall through to account addition
         else:
