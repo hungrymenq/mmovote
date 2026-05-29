@@ -819,8 +819,26 @@ class VoteEngine:
                 logger.error(result["error"])
                 return result
 
-            # Wait for vote to register
-            self._random_delay(3, 5)
+            # Wait for vote to register (polling for success keywords)
+            confirmed = False
+            success_keywords = [
+                "голос принят",
+                "вы уже голосовали сегодня",
+                "вы сможете проголосовать через",
+                "информация о ваших голосах доступна",
+                "голос принят на обработку"
+            ]
+            for _ in range(30):
+                page_text = self.driver.page_source.lower()
+                if any(keyword in page_text for keyword in success_keywords):
+                    logger.info("✅ Vote confirmation detected in page source!")
+                    confirmed = True
+                    break
+                time.sleep(0.3)
+
+            if not confirmed:
+                logger.warning("Vote confirmation not detected within timeout, proceeding anyway")
+
 
             if take_screenshot:
                 ts = datetime.now().strftime("%Y%m%d_%H%M%S")
