@@ -249,20 +249,25 @@ class VoteEngine:
                         document.dispatchEvent(mouseup);
                     """, slider, distance)
 
-                # Wait for QapTcha to unlock (hidden field gets populated)
-                time.sleep(1.5)
+                # Wait for QapTcha to unlock (hidden field gets populated with token)
+                solved = False
+                start_time = time.time()
+                while time.time() - start_time < 10.0:
+                    try:
+                        hidden = self.driver.find_element(By.CSS_SELECTOR,
+                            ".QapTcha input[type='hidden']")
+                        val = hidden.get_attribute("value")
+                        if val and len(val) > 0:
+                            solved = True
+                            break
+                    except:
+                        pass
+                    time.sleep(0.5)
 
-                # Check if slider succeeded — QapTcha adds a hidden input with value
-                try:
-                    hidden = self.driver.find_element(By.CSS_SELECTOR,
-                        ".QapTcha input[type='hidden']")
-                    val = hidden.get_attribute("value")
-                    if val and len(val) > 0:
-                        logger.info("✅ QapTcha slider solved!")
-                        self._random_delay(0.5, 1.5)
-                        return True
-                except:
-                    pass
+                if solved:
+                    logger.info("✅ QapTcha slider solved!")
+                    self._random_delay(0.5, 1.5)
+                    return True
 
                 logger.warning(f"QapTcha slider did not activate on attempt {attempt + 1}")
             except TimeoutException:
@@ -450,6 +455,25 @@ class VoteEngine:
             logger.info(f"Navigating to vote page: {self.server_url}")
             self.driver.get(self.server_url)
             self._random_delay(3, 5)
+
+            # Check if we have already voted today
+            page_text = self.driver.page_source
+            if "вы сможете проголосовать через" in page_text.lower() or "вы уже голосовали сегодня" in page_text.lower():
+                logger.info("ℹ️ Account has already voted today (timer/limitation found on page)")
+                result["success"] = True
+                result["already_voted"] = True
+                if take_screenshot:
+                    try:
+                        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        nick_clean = nickname.replace(" ", "_")[:20]
+                        filename = f"already_voted_{nick_clean}_{ts}.png"
+                        filepath = os.path.join(SCREENSHOTS_DIR, filename)
+                        os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+                        self.driver.save_screenshot(filepath)
+                        result["screenshot"] = filepath
+                    except Exception as sse:
+                        logger.warning(f"Failed to take already_voted screenshot: {sse}")
+                return result
 
             # Step 1: Solve QapTcha slider
             if not self._solve_qaptcha():
