@@ -177,25 +177,25 @@ class VoteEngine:
                 bg_width = bg_slider.size["width"]
 
                 # Calculate distance to slide
-                distance = bg_width - slider_width - 5  # small offset
+                if bg_width == 0 or slider_width == 0:
+                    bg_width = 300
+                    slider_width = 50
+                distance = bg_width - slider_width + 10  # Ensure we drag all the way to the end (overdrag is clamped by the widget)
 
-                # Perform drag with human-like motion
-                actions = ActionChains(self.driver, duration=random.randint(500, 1500))
-                actions.click_and_hold(slider).perform()
-                self._random_delay(0.2, 0.5)
+                # Perform drag with human-like motion in a single continuous action chain
+                actions = ActionChains(self.driver)
+                actions.click_and_hold(slider)
 
                 # Move in steps (human-like)
-                steps = random.randint(5, 12)
+                steps = random.randint(6, 12)
                 step_size = distance / steps
                 for i in range(steps):
-                    offset = step_size + random.uniform(-3, 3)
-                    actions.move_by_offset(offset, random.uniform(-2, 2)).perform()
-                    time.sleep(random.uniform(0.05, 0.15))
+                    offset = step_size + random.uniform(-2, 2)
+                    actions.move_by_offset(offset, random.uniform(-1, 1))
 
-                # Final adjustment
-                actions.move_by_offset(random.uniform(1, 5), 0).perform()
-                time.sleep(random.uniform(0.1, 0.3))
-                actions.release().perform()
+                # Release the mouse at the end
+                actions.release()
+                actions.perform()
 
                 # Wait for QapTcha to unlock (hidden field gets populated)
                 time.sleep(1.5)
