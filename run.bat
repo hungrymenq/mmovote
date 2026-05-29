@@ -1,6 +1,5 @@
 @echo off
 title MMOVote Bot Launcher
-chcp 65001 > nul
 
 cd /d "%~dp0"
 
@@ -11,18 +10,18 @@ echo =========================================
 rem Check Python
 python --version >nul 2>&1
 if errorlevel 1 (
-    echo [ERROR] Python не найден на вашей системе!
-    echo Пожалуйста, установите Python 3.9+ и обязательно поставьте галочку "Add Python to PATH" при установке.
+    echo [ERROR] Python was not found in your PATH!
+    echo Please install Python 3.9+ and check the 'Add Python to PATH' box.
     pause
     exit /b 1
 )
 
 rem Create venv if not exists
 if not exist venv (
-    echo [INFO] Виртуальное окружение не найдено. Создание venv...
+    echo [INFO] Virtual environment not found. Creating venv...
     python -m venv venv
     if errorlevel 1 (
-        echo [ERROR] Не удалось создать виртуальное окружение.
+        echo [ERROR] Failed to create virtual environment.
         pause
         exit /b 1
     )
@@ -31,35 +30,35 @@ if not exist venv (
 rem Activate venv
 call venv\Scripts\activate
 
-rem Install requirements if seleniumbase is not installed yet
+rem Install requirements if seleniumbase is not installed
 if not exist venv\Lib\site-packages\seleniumbase (
-    echo [INFO] Установка зависимостей из requirements.txt...
+    echo [INFO] Installing dependencies from requirements.txt...
     python -m pip install --upgrade pip
     pip install -r requirements.txt
     if errorlevel 1 (
-        echo [ERROR] Ошибка при установке зависимостей.
+        echo [ERROR] Error installing dependencies.
         pause
         exit /b 1
     )
-    echo [SUCCESS] Все зависимости успешно установлены!
+    echo [SUCCESS] All dependencies installed successfully!
 )
 
 rem Check .env
 if not exist .env (
-    echo [WARNING] Файл .env не найден! Копирую из .env.example...
+    echo [WARNING] .env file not found! Copying from .env.example...
     copy .env.example .env
-    echo [WARNING] Пожалуйста, настройте файл .env вашими ключами (BOT_TOKEN, ADMIN_IDS и др.).
+    echo [WARNING] Please configure your .env file in Notepad.
     notepad .env
     pause
     exit /b 0
 )
 
-echo [INFO] Запуск бота MMOVote...
+echo [INFO] Starting MMOVote Bot...
 echo =========================================
 python main.py
 if errorlevel 1 (
     echo.
-    echo [WARNING] Бот завершился с ошибкой.
+    echo [WARNING] Bot exited with error.
 )
 echo =========================================
 pause
