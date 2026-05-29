@@ -2315,7 +2315,8 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
                     ["bash", restart_script],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
-                    cwd=project_root
+                    cwd=project_root,
+                    start_new_session=True
                 )
                 await _clean_shutdown(client)
                 os._exit(0)
@@ -2359,7 +2360,8 @@ async def restart_bot(client: Client, callback: CallbackQuery):
             ["bash", restart_script],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            cwd=project_root
+            cwd=project_root,
+            start_new_session=True
         )
         await _clean_shutdown(client)
         os._exit(0)
