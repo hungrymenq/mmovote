@@ -516,17 +516,24 @@ class VoteEngine:
                 self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", vote_btn)
                 self._random_delay(0.5, 1)
                 
+                # Check tag name before clicking, as clicking might navigate/refresh and make the element stale
+                is_form = False
+                try:
+                    is_form = (vote_btn.tag_name == "form")
+                except Exception as te:
+                    logger.debug(f"Could not get tag name: {te}")
+                
                 # Click it via JavaScript to bypass overlay/interactivity issues
                 self.driver.execute_script("arguments[0].click();", vote_btn)
                 logger.info("✅ Vote button clicked via JavaScript!")
                 
                 # Also try standard submit if we resolved to the form element
-                if vote_btn.tag_name == "form":
+                if is_form:
                     try:
                         self.driver.execute_script("arguments[0].submit();", vote_btn)
                         logger.info("✅ Form submitted via submit() fallback!")
-                    except:
-                        pass
+                    except Exception as se:
+                        logger.debug(f"Form submission fallback error: {se}")
                         
             except Exception as e:
                 result["error"] = f"Could not click vote button: {e}"
