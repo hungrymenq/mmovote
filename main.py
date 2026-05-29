@@ -52,6 +52,8 @@ load_dotenv()
 import config
 from db.models import init_db, add_log
 from bot.handlers import create_app, setup_handlers
+from pyrogram.enums import ParseMode
+from engine.voter import VoteEngine
 # Create required directories before setup
 os.makedirs("logs", exist_ok=True)
 os.makedirs("screenshots", exist_ok=True)
@@ -295,7 +297,6 @@ async def scheduled_vote():
     if handlers.voting_in_progress:
         logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
         if bot_app:
-            from pyrogram.enums import ParseMode
             for admin_id in config.ADMIN_IDS:
                 try:
                     await bot_app.send_message(
@@ -317,7 +318,6 @@ async def scheduled_vote():
             logger.info("No active accounts to vote — skipping scheduled task")
             if bot_app:
                 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-                from pyrogram.enums import ParseMode
                 keyboard = InlineKeyboardMarkup([
                     [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
                     [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
@@ -338,7 +338,6 @@ async def scheduled_vote():
         
         # Notify admins about start
         if bot_app:
-            from pyrogram.enums import ParseMode
             for admin_id in config.ADMIN_IDS:
                 try:
                     await bot_app.send_message(
@@ -369,7 +368,6 @@ async def scheduled_vote():
     # Notify admins about completion
     if bot_app:
         from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from pyrogram.enums import ParseMode
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
             [InlineKeyboardButton("🏠 Главное меню", callback_data="back_main")]
