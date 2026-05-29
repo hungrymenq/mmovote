@@ -456,6 +456,12 @@ class VoteEngine:
             self.driver.get(self.server_url)
             self._random_delay(3, 5)
 
+            # Check if redirected to profile (means account is not activated)
+            if "/profile" in self.driver.current_url:
+                logger.warning(f"⚠️ Account is not activated (redirected to profile): {self.driver.current_url}")
+                result["error"] = "account_not_activated"
+                return result
+
             # Check if we have already voted today
             page_text = self.driver.page_source
             if "вы сможете проголосовать через" in page_text.lower() or "вы уже голосовали сегодня" in page_text.lower():
@@ -566,11 +572,9 @@ class VoteEngine:
                 button_selectors = [
                     (By.CSS_SELECTOR, "#check_vote_form input[type='submit']"),
                     (By.CSS_SELECTOR, "#check_vote_form button[type='submit']"),
-                    (By.CSS_SELECTOR, "input[type='submit']"),
-                    (By.CSS_SELECTOR, "button[type='submit']"),
-                    (By.CSS_SELECTOR, "input[value='ПРОГОЛОСОВАТЬ']"),
-                    (By.CSS_SELECTOR, "input[value*='ГОЛОС']"),
-                    (By.CSS_SELECTOR, "button[class*='vote']"),
+                    (By.CSS_SELECTOR, "#check_vote_form input[value='ПРОГОЛОСОВАТЬ']"),
+                    (By.CSS_SELECTOR, "#check_vote_form input[value*='ГОЛОС']"),
+                    (By.CSS_SELECTOR, "#check_vote_form button[class*='vote']"),
                     (By.ID, "check_vote_form")  # Fallback to the form itself
                 ]
                 
@@ -782,7 +786,7 @@ class VoteEngine:
                     self.logout()
                     self.close()
 
-                    # Delete proxy from database after vote fail
+                    # Delete proxy from database after vote fail (including unactivated accounts to protect other runs)
                     if resolved_proxy:
                         try:
                             from db.models import get_db, delete_proxy
@@ -790,9 +794,14 @@ class VoteEngine:
                             row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                             if row:
                                 delete_proxy(row["id"])
-                                logger.info(f"Deleted non-working proxy after vote fail: {resolved_proxy[:40]}")
+                                logger.info(f"Deleted proxy after vote fail: {resolved_proxy[:40]}")
                         except Exception as db_err:
                             logger.warning(f"Failed to delete proxy: {db_err}")
+
+                    if vote_err == "account_not_activated":
+                        result["error"] = vote_err
+                        logger.error("Account is not activated on MMOTOP, aborting retries")
+                        return result
 
                     logger.warning(f"Attempt {attempt + 1} vote failed: {vote_err}. Retrying...")
                     result["error"] = vote_err

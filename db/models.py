@@ -160,10 +160,16 @@ def update_account_after_vote(account_id: int, success: bool, error: str = ""):
             WHERE id=?
         """, (now, account_id))
     else:
+        status_to_set = 'active'
+        if error == 'account_not_activated':
+            status_to_set = 'unactivated'
+        elif error:
+            status_to_set = 'error'
+
         conn.execute("""
             UPDATE accounts 
             SET status=? WHERE id=?
-        """, ('error' if error else 'active', account_id))
+        """, (status_to_set, account_id))
         if error:
             add_log(account_id, "vote_error", error[:200])
     conn.commit()

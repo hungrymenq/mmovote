@@ -374,6 +374,28 @@ async def handle_callback(client: Client, callback: CallbackQuery):
             await callback.answer("Ошибка при обработке скриншота", show_alert=True)
         return
 
+    if data.startswith("activate_acc_"):
+        try:
+            acc_id = int(data.split("_")[-1])
+            from db.models import get_db, get_account
+            acc = get_account(acc_id)
+            if acc:
+                conn = get_db()
+                conn.execute("UPDATE accounts SET status='active', last_vote=NULL WHERE id=?", (acc_id,))
+                conn.commit()
+                await callback.message.edit_text(
+                    f"✅ **Аккаунт `{acc['email']}` успешно активирован!**\n"
+                    f"Автоматическое голосование для него возобновлено. Бот попробует проголосовать при следующем запуске.",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                await callback.answer("Аккаунт активирован", show_alert=True)
+            else:
+                await callback.answer("Аккаунт не найден", show_alert=True)
+        except Exception as e:
+            logger.error(f"Error activating account: {e}")
+            await callback.answer("Ошибка активации аккаунта", show_alert=True)
+        return
+
     # Public callbacks (any user)
     if data in ("user_cabinet", "alert_account", "check_vote", "request_screenshot",
                 "back_main", "help", "edit_my_account", "user_add_acc",
@@ -1912,16 +1934,31 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
             # Notify owner about error
             if account.get("owner_tg_id"):
                 try:
-                    await client.send_message(
-                        account["owner_tg_id"],
-                        f"❌ **Ошибка голосования**\n\n"
-                        f"Аккаунт: `{account['email']}`\n"
-                        f"Ник: `{account.get('nickname', '')}`\n"
-                        f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
-                        f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» "
-                        f"в личном кабинете.",
-                        parse_mode=ParseMode.MARKDOWN
-                    )
+                    if result.get("error") == "account_not_activated":
+                        keyboard = InlineKeyboardMarkup([[
+                            InlineKeyboardButton("✅ Я активировал аккаунт", callback_data=f"activate_acc_{account['id']}")
+                        ]])
+                        await client.send_message(
+                            account["owner_tg_id"],
+                            f"⚠️ **Внимание: Аккаунт не активирован на MMOTOP!**\n\n"
+                            f"Аккаунт: `{account['email']}`\n"
+                            f"Бот зафиксировал перенаправление на страницу `/profile` (это означает, что аккаунт не подтвержден по email/телефону).\n\n"
+                            f"**Голосование для этого аккаунта приостановлено.**\n"
+                            f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование.",
+                            reply_markup=keyboard,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    else:
+                        await client.send_message(
+                            account["owner_tg_id"],
+                            f"❌ **Ошибка голосования**\n\n"
+                            f"Аккаунт: `{account['email']}`\n"
+                            f"Ник: `{account.get('nickname', '')}`\n"
+                            f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
+                            f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» "
+                            f"в личном кабинете.",
+                            parse_mode=ParseMode.MARKDOWN
+                        )
                 except:
                     pass
 
