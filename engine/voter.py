@@ -484,22 +484,54 @@ class VoteEngine:
             # Step 4: Click vote button
             self._random_delay(1, 2)
             try:
-                vote_btn = WebDriverWait(self.driver, 10).until(
-                    EC.element_to_be_clickable((By.ID, "check_vote_form"))
-                )
+                vote_btn = None
+                
+                # List of possible selectors for the submit button
+                button_selectors = [
+                    (By.CSS_SELECTOR, "#check_vote_form input[type='submit']"),
+                    (By.CSS_SELECTOR, "#check_vote_form button[type='submit']"),
+                    (By.CSS_SELECTOR, "input[type='submit']"),
+                    (By.CSS_SELECTOR, "button[type='submit']"),
+                    (By.CSS_SELECTOR, "input[value='ПРОГОЛОСОВАТЬ']"),
+                    (By.CSS_SELECTOR, "input[value*='ГОЛОС']"),
+                    (By.CSS_SELECTOR, "button[class*='vote']"),
+                    (By.ID, "check_vote_form")  # Fallback to the form itself
+                ]
+                
+                for by, sel in button_selectors:
+                    try:
+                        element = WebDriverWait(self.driver, 5).until(
+                            EC.presence_of_element_located((by, sel))
+                        )
+                        if element.is_displayed():
+                            vote_btn = element
+                            break
+                    except:
+                        continue
+                        
+                if not vote_btn:
+                    raise Exception("Vote button not found using any selectors")
+                
+                # Scroll button into view
+                self.driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", vote_btn)
+                self._random_delay(0.5, 1)
+                
+                # Click it via JavaScript to bypass overlay/interactivity issues
                 self.driver.execute_script("arguments[0].click();", vote_btn)
-                logger.info("✅ Vote button clicked!")
+                logger.info("✅ Vote button clicked via JavaScript!")
+                
+                # Also try standard submit if we resolved to the form element
+                if vote_btn.tag_name == "form":
+                    try:
+                        self.driver.execute_script("arguments[0].submit();", vote_btn)
+                        logger.info("✅ Form submitted via submit() fallback!")
+                    except:
+                        pass
+                        
             except Exception as e:
-                # Try by value
-                try:
-                    vote_btn = self.driver.find_element(
-                        By.CSS_SELECTOR, "input[value='ПРОГОЛОСОВАТЬ']"
-                    )
-                    self.driver.execute_script("arguments[0].click();", vote_btn)
-                except:
-                    result["error"] = f"Could not click vote button: {e}"
-                    logger.error(result["error"])
-                    return result
+                result["error"] = f"Could not click vote button: {e}"
+                logger.error(result["error"])
+                return result
 
             # Wait for vote to register
             self._random_delay(3, 5)
@@ -696,6 +728,8 @@ class VoteEngine:
 
                 logger.warning(f"Attempt {attempt + 1} threw exception. Retrying...")
                 continue
+
+        return result
 
     def run_all_active(self) -> list[dict]:
         """
