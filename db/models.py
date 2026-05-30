@@ -13,6 +13,14 @@ import config
 _local = threading.local()
 
 
+def get_now() -> datetime:
+    """Get current time in Moscow Standard Time (MSK) as a naive datetime object"""
+    import pytz
+    tz = pytz.timezone("Europe/Moscow")
+    return datetime.now(tz).replace(tzinfo=None)
+
+
+
 def get_db() -> sqlite3.Connection:
     """Thread-safe database connection"""
     if not hasattr(_local, "conn") or _local.conn is None:
@@ -130,7 +138,7 @@ def get_all_accounts(status: str = "") -> list[dict]:
 def get_active_accounts() -> list[dict]:
     """Get accounts that are ready to vote today"""
     conn = get_db()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = get_now().strftime("%Y-%m-%d")
     rows = conn.execute("""
         SELECT a.* FROM accounts a
         WHERE a.status = 'active'
@@ -152,7 +160,7 @@ def update_account_status(account_id: int, status: str, votes_today: int = 0):
 
 def update_account_after_vote(account_id: int, success: bool, error: str = "", proxy: str = ""):
     conn = get_db()
-    now = datetime.now().isoformat()
+    now = get_now().isoformat()
     if success:
         if proxy:
             conn.execute("""
@@ -208,7 +216,7 @@ def add_vote(account_id: int, server_id: str, nickname: str,
     c = conn.execute(
         "INSERT INTO votes (account_id, server_id, nickname, voted_at, screenshot_path, error) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (account_id, server_id, nickname, datetime.now().isoformat(), screenshot_path, error)
+        (account_id, server_id, nickname, get_now().isoformat(), screenshot_path, error)
     )
     conn.commit()
     return c.lastrowid
@@ -219,7 +227,7 @@ def confirm_vote(vote_id: int):
     conn = get_db()
     conn.execute(
         "UPDATE votes SET confirmed=1, confirmed_at=? WHERE id=?",
-        (datetime.now().isoformat(), vote_id)
+        (get_now().isoformat(), vote_id)
     )
     conn.commit()
 
@@ -227,7 +235,7 @@ def confirm_vote(vote_id: int):
 def get_unconfirmed_votes() -> list[dict]:
     """Get votes that need confirmation check (older than 55 min)"""
     conn = get_db()
-    cutoff = (datetime.now() - timedelta(minutes=55)).isoformat()
+    cutoff = (get_now() - timedelta(minutes=55)).isoformat()
     rows = conn.execute("""
         SELECT v.*, a.email, a.password, a.proxy 
         FROM votes v JOIN accounts a ON v.account_id = a.id
@@ -239,7 +247,7 @@ def get_unconfirmed_votes() -> list[dict]:
 
 def get_today_stats() -> dict:
     conn = get_db()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = get_now().strftime("%Y-%m-%d")
     
     total = conn.execute("SELECT COUNT(*) as c FROM accounts").fetchone()["c"]
     active = conn.execute("SELECT COUNT(*) as c FROM accounts WHERE status='active'").fetchone()["c"]
@@ -351,7 +359,7 @@ def update_proxy_last_used(proxy_str: str):
     conn = get_db()
     conn.execute(
         "UPDATE proxies SET last_used=? WHERE proxy=?",
-        (datetime.now().isoformat(), proxy_str)
+        (get_now().isoformat(), proxy_str)
     )
     conn.commit()
 
@@ -360,7 +368,7 @@ def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
     conn = get_db()
     conn.execute(
         "UPDATE proxies SET status=?, last_checked=?, response_time_ms=? WHERE id=?",
-        (status, datetime.now().isoformat(), response_time, proxy_id)
+        (status, get_now().isoformat(), response_time, proxy_id)
     )
     conn.commit()
 
