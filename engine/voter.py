@@ -16,10 +16,7 @@ import logging
 from datetime import datetime
 from typing import Optional
 
-from seleniumbase import Driver
-from seleniumbase.undetected import Chrome as UndetectedChrome
 from selenium.webdriver.common.by import By
-from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
@@ -27,115 +24,8 @@ from selenium.common.exceptions import TimeoutException, NoSuchElementException
 import config
 from db.models import add_vote, update_account_after_vote, add_log
 
+
 logger = logging.getLogger("mmovote.engine")
-
-# Monkeypatch SeleniumBase proxy extension creation to use fixed MV3 asyncBlocking code
-import zipfile
-from contextlib import suppress
-import seleniumbase.core.proxy_helper as sb_proxy_helper
-
-def fixed_create_proxy_ext(
-    proxy_string,
-    proxy_user,
-    proxy_pass,
-    proxy_scheme="http",
-    bypass_list=None,
-    zip_it=True,
-):
-    if not bypass_list:
-        bypass_list = ""
-        
-    proxy_protocol = ""
-    if proxy_string.count("://") == 1:
-        proxy_protocol = proxy_string.split("://")[0] + "://"
-        proxy_string = proxy_string.split("://")[1]
-    proxy_host = proxy_protocol + proxy_string.split(":")[0]
-    proxy_port = proxy_string.split(":")[1]
-    
-    background_js = (
-        "var config = {\n"
-        "    mode: 'fixed_servers',\n"
-        "    rules: {\n"
-        "      singleProxy: {\n"
-        "        scheme: 'http',\n"
-        "        host: '%s',\n"
-        "        port: parseInt('%s')\n"
-        "      },\n"
-        "    bypassList: ['%s']\n"
-        "    }\n"
-        "  };\n"
-        "chrome.proxy.settings.set({value: config, scope: 'regular'}, function() {});\n"
-        "chrome.webRequest.onAuthRequired.addListener(\n"
-        "    (details, callback) => {\n"
-        "        callback({\n"
-        "            authCredentials: {\n"
-        "                username: '%s',\n"
-        "                password: '%s'\n"
-        "            }\n"
-        "        });\n"
-        "    },\n"
-        "    {urls: ['<all_urls>']},\n"
-        "    ['asyncBlocking']\n"
-        ");" % (
-            proxy_scheme,
-            proxy_host,
-            proxy_port,
-            bypass_list,
-            proxy_user,
-            proxy_pass,
-        )
-    )
-    
-    manifest_json = (
-        "{\n"
-        "\"version\": \"1.0.0\",\n"
-        "\"manifest_version\": 3,\n"
-        "\"name\": \"Chrome Proxy\",\n"
-        "\"permissions\": [\n"
-        "    \"proxy\",\n"
-        "    \"tabs\",\n"
-        "    \"unlimitedStorage\",\n"
-        "    \"storage\",\n"
-        "    \"webRequest\",\n"
-        "    \"webRequestAuthProvider\"\n"
-        "],\n"
-        "\"host_permissions\": [\n"
-        "    \"<all_urls>\"\n"
-        "],\n"
-        "\"background\": {\n"
-        "\"service_worker\": \"background.js\"\n"
-        "},\n"
-        "\"minimum_chrome_version\":\"88.0.0\"\n"
-        "}"
-    )
-    
-    downloads_path = os.path.join(os.path.abspath("."), sb_proxy_helper.DOWNLOADS_DIR)
-    if not os.path.exists(downloads_path):
-        os.mkdir(downloads_path)
-        
-    if zip_it:
-        zf = zipfile.ZipFile(sb_proxy_helper.PROXY_ZIP_PATH, mode="w")
-        zf.writestr("background.js", background_js)
-        zf.writestr("manifest.json", manifest_json)
-        zf.close()
-        with suppress(Exception):
-            import seleniumbase.fixtures.shared_utils as shared_utils
-            shared_utils.make_writable(sb_proxy_helper.PROXY_ZIP_PATH)
-    else:
-        proxy_ext_dir = sb_proxy_helper.PROXY_DIR_PATH
-        if not os.path.exists(proxy_ext_dir):
-            os.mkdir(proxy_ext_dir)
-        with suppress(Exception):
-            import seleniumbase.fixtures.shared_utils as shared_utils
-            shared_utils.make_writable(proxy_ext_dir)
-        manifest_file = os.path.join(proxy_ext_dir, "manifest.json")
-        with open(manifest_file, mode="w") as f:
-            f.write(manifest_json)
-        background_file = os.path.join(proxy_ext_dir, "background.js")
-        with open(background_file, mode="w") as f:
-            f.write(background_js)
-
-sb_proxy_helper.create_proxy_ext = fixed_create_proxy_ext
 
 SCREENSHOTS_DIR = "screenshots"
 
@@ -149,205 +39,136 @@ class VoteEngine:
         self.login_url = f"{config.MMOTOP_URL}/users/sign_in"
         self.last_login_error = ""
 
-    def _create_driver(self, proxy: str = "") -> Driver:
-        """Create a stealth browser instance"""
-        options = []
-        if proxy:
-            options.append(f"--proxy-server={proxy}")
-        if config.CHROMIUM_PATH:
-            options.append(f"--binary={config.CHROMIUM_PATH}")
+    def _create_driver(self, proxy: str = ""):
+        """Create a stealth browser instance using standard webdriver.Chrome (no SeleniumBase — Termux ARM64 incompatible)"""
+        from selenium import webdriver
+        from selenium.webdriver.chrome.options import Options
+        from selenium.webdriver.chrome.service import Service
 
-        # Clean proxy string for SeleniumBase Driver call (remove http:// or https:// prefix to allow correct credentials parsing)
-        sb_proxy = proxy
-        if proxy.startswith("http://"):
-            sb_proxy = proxy[7:]
-        elif proxy.startswith("https://"):
-            sb_proxy = proxy[8:]
+        termux_chrome = "/data/data/com.termux/files/usr/bin/chromium"
+        termux_chrome_alt = "/data/data/com.termux/files/usr/bin/chromium-browser"
+        termux_driver = "/data/data/com.termux/files/usr/bin/chromedriver"
 
-        # Handle authenticated proxies via a custom MV3 extension to avoid browser prompts
-        if "@" in sb_proxy:
-            logger.info("Authenticated proxy detected. Generating custom extension and using non-UC mode...")
+        if not os.path.exists(termux_chrome) and os.path.exists(termux_chrome_alt):
+            termux_chrome = termux_chrome_alt
+
+        chrome_options = Options()
+
+        # MUST use headless=new — X11 doesn't work on Termux Chromium 148 ARM64
+        headless_flag = "--headless=new" if config.HEADLESS else "--headless=false"
+        chrome_options.add_argument(headless_flag)
+        chrome_options.add_argument("--no-sandbox")
+        chrome_options.add_argument("--disable-gpu")
+        chrome_options.add_argument("--disable-dev-shm-usage")
+        chrome_options.add_argument("--no-first-run")
+        chrome_options.add_argument("--no-default-browser-check")
+        chrome_options.add_argument("--window-size=1280,720")
+        chrome_options.add_argument(
+            "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        )
+
+        # Stealth: hide automation from Cloudflare
+        chrome_options.add_argument("--disable-blink-features=AutomationControlled")
+        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        chrome_options.add_experimental_option("useAutomationExtension", False)
+
+        # Lang / locale
+        chrome_options.add_argument("--lang=ru")
+        chrome_options.add_argument("--accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8")
+
+        # Proxy handling
+        if proxy and "@" in proxy:
+            # Authenticated proxy — inject MV2 extension for auto-auth
             try:
-                username_password, host_port = sb_proxy.split("@", 1)
-                proxy_user, proxy_pass = username_password.split(":", 1)
-                proxy_host, proxy_port = host_port.split(":", 1)
-                
-                proxy_ext_dir = os.path.abspath(os.path.join("downloaded_files", "proxy_ext_dir"))
-                if not os.path.exists(proxy_ext_dir):
-                    os.makedirs(proxy_ext_dir)
-                    
-                background_js = (
-                    "var config = {\n"
-                    "    mode: 'fixed_servers',\n"
-                    "    rules: {\n"
-                    "      singleProxy: {\n"
-                    "        scheme: 'http',\n"
-                    "        host: '%s',\n"
-                    "        port: parseInt('%s')\n"
-                    "      }\n"
-                    "    }\n"
-                    "  };\n"
-                    "chrome.proxy.settings.set({value: config, scope: 'regular'}, function() {});\n"
-                    "chrome.webRequest.onAuthRequired.addListener(\n"
-                    "    (details, callback) => {\n"
-                    "        callback({\n"
-                    "            authCredentials: {\n"
-                    "                username: '%s',\n"
-                    "                password: '%s'\n"
-                    "            }\n"
-                    "        });\n"
-                    "    },\n"
-                    "    {urls: ['<all_urls>']},\n"
-                    "    ['asyncBlocking']\n"
-                    ");" % (proxy_host, proxy_port, proxy_user, proxy_pass)
-                )
-                
-                manifest_json = """{
-"version": "1.0.0",
-"manifest_version": 3,
-"name": "Chrome Proxy",
-"permissions": [
-    "proxy",
-    "tabs",
-    "unlimitedStorage",
-    "storage",
-    "webRequest",
-    "webRequestAuthProvider"
-],
-"host_permissions": [
-    "<all_urls>"
-],
-"background": {
-    "service_worker": "background.js"
-},
-"minimum_chrome_version":"88.0.0"
-}"""
-                with open(os.path.join(proxy_ext_dir, "manifest.json"), "w", encoding="utf-8") as f:
-                    f.write(manifest_json)
-                with open(os.path.join(proxy_ext_dir, "background.js"), "w", encoding="utf-8") as f:
-                    f.write(background_js)
-                
-                driver = Driver(
-                    browser="chrome",
-                    uc=False,  # Force non-UC for extension settings to apply correctly
-                    headless=config.HEADLESS,
-                    incognito=False,
-                    agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                    locale_code="ru",
-                    disable_csp=True,
-                    enable_sync=False,
-                    use_auto_ext=False,
-                    no_sandbox=True,
-                    disable_gpu=True,
-                    extension_dir=proxy_ext_dir,
-                )
-                self.driver = driver
-                driver.set_window_size(1280, 720)
-                return driver
-            except Exception as ex:
-                logger.warning(f"Failed to launch authenticated proxy with custom extension: {ex}. Falling back to default...")
-                self.close()
+                ext_dir = os.path.abspath(os.path.join("downloaded_files", "proxy_auth_ext"))
+                os.makedirs(ext_dir, exist_ok=True)
 
+                # Parse proxy string: [scheme://]user:pass@host:port
+                auth_part = proxy.split("://")[1].split("@")[0] if "://" in proxy else proxy.split("@")[0]
+                proxy_user, proxy_pass = auth_part.split(":", 1)
+                rest = proxy.split("@")[1]
+                proxy_host, proxy_port = rest.rsplit(":", 1)
+
+                manifest = {
+                    "version": "1.0.0",
+                    "manifest_version": 2,
+                    "name": "Proxy Auth",
+                    "permissions": ["proxy", "tabs", "webRequest", "webRequestBlocking", "<all_urls>"],
+                    "background": {"scripts": ["background.js"]},
+                }
+                import json
+                with open(os.path.join(ext_dir, "manifest.json"), "w") as f:
+                    json.dump(manifest, f)
+
+                bg_js = (
+                    'var config = {\n'
+                    '    mode: "fixed_servers",\n'
+                    '    rules: {\n'
+                    '        singleProxy: {\n'
+                    f'            scheme: "http",\n'
+                    f'            host: "{proxy_host}",\n'
+                    f'            port: parseInt("{proxy_port}")\n'
+                    '        }\n'
+                    '    }\n'
+                    '};\n'
+                    'chrome.proxy.settings.set({value: config, scope: "regular"}, function() {});\n'
+                    'chrome.webRequest.onAuthRequired.addListener(\n'
+                    '    function(details, callbackFn) {\n'
+                    '        callbackFn({\n'
+                    '            authCredentials: {\n'
+                    f'                username: "{proxy_user}",\n'
+                    f'                password: "{proxy_pass}"\n'
+                    '            }\n'
+                    '        });\n'
+                    '    },\n'
+                    '    {urls: ["<all_urls>"]},\n'
+                    '    ["asyncBlocking"]\n'
+                    ');\n'
+                )
+                with open(os.path.join(ext_dir, "background.js"), "w") as f:
+                    f.write(bg_js)
+
+                chrome_options.add_argument(f"--load-extension={ext_dir}")
+                logger.info("Added proxy auth extension (MV2) for authenticated proxy")
+            except Exception as ext_ex:
+                logger.warning(f"Failed to create proxy auth extension: {ext_ex}")
+                # Fallback: use proxy-server with auth in URL (won't auto-auth but may prompt)
+                chrome_options.add_argument(f"--proxy-server={proxy}")
+        elif proxy:
+            chrome_options.add_argument(f"--proxy-server={proxy}")
+
+        # Set binary location
+        if os.path.exists(termux_chrome):
+            logger.info(f"Using system chromium: {termux_chrome}")
+            chrome_options.binary_location = termux_chrome
+        elif config.CHROMIUM_PATH:
+            chrome_options.binary_location = config.CHROMIUM_PATH
+
+        # Service with driver
+        if os.path.exists(termux_driver):
+            logger.info(f"Using system chromedriver: {termux_driver}")
+            service = Service(executable_path=termux_driver)
+        else:
+            service = Service()
+
+        driver = webdriver.Chrome(service=service, options=chrome_options)
+        self.driver = driver
+
+        # Stealth CDP — disable navigator.webdriver
         try:
-            logger.info("Attempting to launch browser with SeleniumBase uc=True...")
-            driver = Driver(
-                browser="chrome",
-                uc=True,  # Undetected Chrome mode
-                headless=config.HEADLESS,  # Must be visible for QapTcha + Turnstile
-                incognito=False,
-                agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                locale_code="ru",
-                # Disable automation flags
-                disable_csp=True,
-                enable_sync=False,
-                use_auto_ext=False,
-                no_sandbox=True,
-                disable_gpu=True,
-                **({} if not sb_proxy else {"proxy": sb_proxy}),
-            )
-            self.driver = driver
-        except Exception as e:
-            logger.warning(f"Failed to launch with SeleniumBase uc=True: {e}. Trying SeleniumBase uc=False...")
-            try:
-                driver = Driver(
-                    browser="chrome",
-                    uc=False,  # Fall back to standard SeleniumBase
-                    headless=config.HEADLESS,
-                    incognito=False,
-                    agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
-                    locale_code="ru",
-                    # Disable automation flags
-                    disable_csp=True,
-                    enable_sync=False,
-                    use_auto_ext=False,
-                    no_sandbox=True,
-                    disable_gpu=True,
-                    **({} if not sb_proxy else {"proxy": sb_proxy}),
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": (
+                    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                    "Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});"
+                    "Object.defineProperty(navigator, 'languages', {get: () => ['ru-RU', 'ru']});"
                 )
-                self.driver = driver
-            except Exception as e2:
-                logger.warning(f"Failed to launch with SeleniumBase uc=False: {e2}. Falling back to standard selenium.webdriver.Chrome...")
-                from selenium import webdriver
-                from selenium.webdriver.chrome.options import Options
-                from selenium.webdriver.chrome.service import Service
+            })
+        except Exception as cdpe:
+            logger.warning(f"CDP stealth failed (non-fatal): {cdpe}")
 
-                termux_chrome = "/data/data/com.termux/files/usr/bin/chromium"
-                termux_chrome_alt = "/data/data/com.termux/files/usr/bin/chromium-browser"
-                termux_driver = "/data/data/com.termux/files/usr/bin/chromedriver"
-                
-                if not os.path.exists(termux_chrome) and os.path.exists(termux_chrome_alt):
-                    termux_chrome = termux_chrome_alt
-
-                chrome_options = Options()
-                if config.HEADLESS:
-                    chrome_options.add_argument("--headless")
-                chrome_options.add_argument("--no-sandbox")
-                chrome_options.add_argument("--disable-gpu")
-                chrome_options.add_argument("--disable-dev-shm-usage")
-                chrome_options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
-                
-                # Stealth arguments to bypass Cloudflare Turnstile detection in standard Selenium
-                chrome_options.add_argument("--disable-blink-features=AutomationControlled")
-                chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
-                chrome_options.add_experimental_option('useAutomationExtension', False)
-                
-                if proxy:
-                    chrome_options.add_argument(f"--proxy-server={proxy}")
-
-                # Configure Termux specific paths if they exist
-                if os.path.exists(termux_chrome):
-                    logger.info(f"Termux detected. Using system chromium: {termux_chrome}")
-                    chrome_options.binary_location = termux_chrome
-                elif config.CHROMIUM_PATH:
-                    chrome_options.binary_location = config.CHROMIUM_PATH
-
-                if os.path.exists(termux_driver):
-                    logger.info(f"Termux detected. Using system chromedriver: {termux_driver}")
-                    service = Service(executable_path=termux_driver)
-                else:
-                    service = Service()
-
-                driver = webdriver.Chrome(service=service, options=chrome_options)
-                self.driver = driver
-                
-                # Execute CDP command to disable navigator.webdriver property
-                try:
-                    driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-                        "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-                    })
-                except Exception as cdpe:
-                    logger.warning(f"Failed to execute stealth CDP command: {cdpe}")
-
-        try:
-            self.driver.set_window_size(1280, 720)
-            return self.driver
-        except Exception as se:
-            logger.error(f"Failed to set window size: {se}")
-            self.close()
-            raise se
+        driver.set_window_size(1280, 720)
+        return driver
 
     def _safe_get(self, url, max_retries=3, delay_base=2):
         """Navigate to a URL with retries on network/502/503/504/Cloudflare block errors"""
@@ -397,13 +218,13 @@ class VoteEngine:
 
     def _solve_qaptcha(self) -> bool:
         """
-        Solve the QapTcha jQuery UI slider with up to 3 retries.
-        QapTcha is a simple jQuery slider — just drag it to the right.
+        Solve the QapTcha jQuery UI slider with up to 2 retries.
+        Uses JavaScript MouseEvent (works in headless=new on Termux ARM64).
         """
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 if attempt > 0:
-                    logger.info(f"Retrying QapTcha solution (attempt {attempt + 1}/3)...")
+                    logger.info(f"Retrying QapTcha solution (attempt {attempt + 1}/2)...")
                     try:
                         self.driver.execute_script("location.reload(true);")
                     except:
@@ -418,85 +239,49 @@ class VoteEngine:
                 logger.info("QapTcha slider found, solving...")
 
                 # Get slider dimensions
-                slider_width = slider.size["width"]
-                slider_x = slider.location["x"]
-
-                # Get the bgSlider container width
-                bg_slider = self.driver.find_element(By.CSS_SELECTOR, ".bgSlider")
-                bg_width = bg_slider.size["width"]
-
-                # Calculate distance to slide
-                if bg_width == 0 or slider_width == 0:
+                try:
+                    bg_slider = self.driver.find_element(By.CSS_SELECTOR, ".bgSlider")
+                    bg_width = bg_slider.size["width"]
+                    slider_width = slider.size["width"]
+                except:
                     bg_width = 300
                     slider_width = 50
-                distance = bg_width - slider_width + 10  # Ensure we drag all the way to the end (overdrag is clamped by the widget)
+                distance = bg_width - slider_width + 10
 
-                # Perform drag with human-like motion in a single continuous action chain
-                if attempt == 0:
-                    logger.info("Solving QapTcha slider via Selenium ActionChains...")
-                    actions = ActionChains(self.driver)
-                    actions.click_and_hold(slider)
+                # Use JavaScript MouseEvent from first attempt (more reliable in headless)
+                logger.info("Solving QapTcha slider via JavaScript MouseEvent...")
+                self.driver.execute_script("""
+                    var slider = arguments[0];
+                    var distance = arguments[1];
+                    var rect = slider.getBoundingClientRect();
+                    var startX = rect.left + rect.width / 2;
+                    var startY = rect.top + rect.height / 2;
 
-                    # Move in steps (human-like)
-                    steps = random.randint(6, 12)
-                    step_size = distance / steps
-                    for i in range(steps):
-                        offset = step_size + random.uniform(-2, 2)
-                        actions.move_by_offset(offset, random.uniform(-1, 1))
+                    var mousedown = new MouseEvent('mousedown', {
+                        bubbles: true, view: window,
+                        clientX: startX, clientY: startY,
+                        button: 0, buttons: 1
+                    });
+                    Object.defineProperty(mousedown, 'which', { get: function() { return 1; } });
+                    slider.dispatchEvent(mousedown);
 
-                    # Release the mouse at the end
-                    actions.release()
-                    actions.perform()
-                else:
-                    logger.info("Solving QapTcha slider via JavaScript fallback (simulated mouse events)...")
-                    self.driver.execute_script("""
-                        var slider = arguments[0];
-                        var distance = arguments[1];
-                        var rect = slider.getBoundingClientRect();
-                        var startX = rect.left + rect.width / 2;
-                        var startY = rect.top + rect.height / 2;
-                        
-                        var mousedown = new MouseEvent('mousedown', {
-                            bubbles: true,
-                            cancelable: true,
-                            view: window,
-                            clientX: startX,
-                            clientY: startY,
-                            button: 0,
-                            buttons: 1
-                        });
-                        Object.defineProperty(mousedown, 'which', { get: function() { return 1; } });
-                        slider.dispatchEvent(mousedown);
-                        
-                        var steps = 15;
-                        var currentX = startX;
-                        for (var i = 1; i <= steps; i++) {
-                            currentX = startX + (distance * (i / steps));
-                            var mousemove = new MouseEvent('mousemove', {
-                                bubbles: true,
-                                cancelable: true,
-                                view: window,
-                                clientX: currentX,
-                                clientY: startY,
-                                button: 0,
-                                buttons: 1
-                            });
-                            Object.defineProperty(mousemove, 'which', { get: function() { return 1; } });
-                            document.dispatchEvent(mousemove);
-                        }
-                        
-                        var mouseup = new MouseEvent('mouseup', {
-                            bubbles: true,
-                            cancelable: true,
-                            view: window,
-                            clientX: currentX,
-                            clientY: startY,
-                            button: 0,
-                            buttons: 1
-                        });
-                        Object.defineProperty(mouseup, 'which', { get: function() { return 1; } });
-                        document.dispatchEvent(mouseup);
-                    """, slider, distance)
+                    var steps = 20;
+                    for (var i = 1; i <= steps; i++) {
+                        var x = startX + (distance * (i / steps));
+                        var y = startY + (Math.random() - 0.5) * 4;
+                        document.dispatchEvent(new MouseEvent('mousemove', {
+                            bubbles: true, view: window,
+                            clientX: x, clientY: y,
+                            button: 0, buttons: 1
+                        }));
+                    }
+
+                    document.dispatchEvent(new MouseEvent('mouseup', {
+                        bubbles: true, view: window,
+                        clientX: startX + distance, clientY: startY,
+                        button: 0, buttons: 1
+                    }));
+                """, slider, distance)
 
                 # Wait for QapTcha to unlock (hidden field gets populated with token)
                 solved = False
@@ -520,11 +305,11 @@ class VoteEngine:
 
                 logger.warning(f"QapTcha slider did not activate on attempt {attempt + 1}")
             except TimeoutException:
-                logger.error(f"QapTcha slider not found on page (attempt {attempt + 1}/3)")
+                logger.error(f"QapTcha slider not found on page (attempt {attempt + 1}/2)")
             except Exception as e:
-                logger.error(f"QapTcha error (attempt {attempt + 1}/3): {e}")
+                logger.error(f"QapTcha error (attempt {attempt + 1}/2): {e}")
 
-        logger.error("❌ QapTcha slider failed all 3 attempts")
+        logger.error("❌ QapTcha slider failed all attempts")
         return False
 
     def _solve_turnstile(self) -> bool:
@@ -563,6 +348,11 @@ class VoteEngine:
 
             if not iframes and not turnstile_container:
                 logger.info("No Turnstile widget found on page — continuing")
+                return True
+            
+            # Container exists but iframe not rendered (headless block / not needed) — skip
+            if not iframes and turnstile_container:
+                logger.info("Turnstile container present but widget not rendered (no iframe) — skipping")
                 return True
 
             # 3. If Turnstile is present, click it
