@@ -673,8 +673,21 @@ class VoteEngine:
                     logger.debug(f"Could not get tag name: {te}")
                 
                 # Click it via JavaScript to bypass overlay/interactivity issues
-                self.driver.execute_script("arguments[0].click();", vote_btn)
-                logger.info("✅ Vote button clicked via JavaScript!")
+                # IMPORTANT: vote_btn has disabled attribute. Rails UJS skips disabled buttons.
+                # Instead, find and submit the actual form directly.
+                try:
+                    self.driver.execute_script("""
+                        // Enable the button first, then try clicking
+                        var btn = arguments[0];
+                        btn.disabled = false;
+                        btn.click();
+                    """, vote_btn)
+                    logger.info("✅ Vote button enabled and clicked via JavaScript!")
+                except Exception as ce:
+                    logger.warning(f"Button click failed, trying form submit: {ce}")
+                    # Fallback: submit the form directly
+                    self.driver.execute_script("document.getElementById('new_vote').submit();")
+                    logger.info("✅ Form submitted via direct submit()!")
                 
                 # Also try standard submit if we resolved to the form element
                 if is_form:
