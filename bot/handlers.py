@@ -422,6 +422,14 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         await callback.answer("⛔ Доступ только администратору", show_alert=True)
         return
 
+    if data.startswith("admin_chk_vote_"):
+        await handle_admin_check_vote(client, callback)
+        return
+
+    if data.startswith("admin_scr_lk_"):
+        await handle_admin_screenshot_lk(client, callback)
+        return
+
     if data.startswith("scrape_src_"):
         await handle_scrape_proxies_by_src(client, callback)
         return
@@ -429,6 +437,8 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     handlers = {
         "admin_panel": show_admin_panel,
         "admin_accounts": show_admin_accounts,
+        "admin_check_vote_list": show_admin_check_vote_list,
+        "admin_screenshot_lk_list": show_admin_screenshot_lk_list,
         "admin_proxies": show_admin_proxies,
         "start_voting": start_voting,
         "stop_voting": stop_voting,
@@ -1434,6 +1444,8 @@ async def show_admin_accounts(client: Client, callback: CallbackQuery):
         [InlineKeyboardButton("➕ Добавить", callback_data="add_account"),
          InlineKeyboardButton("🗑 Удалить", callback_data="delete_account")],
         [InlineKeyboardButton("✏️ Редактировать", callback_data="edit_account")],
+        [InlineKeyboardButton("🔍 Проверить голос", callback_data="admin_check_vote_list"),
+         InlineKeyboardButton("📸 Скриншот ЛК", callback_data="admin_screenshot_lk_list")],
         [InlineKeyboardButton("🔄 Сбросить ошибки", callback_data="reset_accounts_status"),
          InlineKeyboardButton("🔥 Полный сброс всех", callback_data="force_reset_all_accounts")],
         [InlineKeyboardButton("◀ Назад", callback_data="admin_panel")],
@@ -2757,6 +2769,259 @@ async def handle_document(client: Client, message: Message):
             os.remove(file_path)
         except:
             pass
+
+
+def sync_check_admin_vote(acc: dict) -> dict:
+    from engine.voter import VoteEngine
+    from db.models import get_db
+    from utils.proxy import resolve_and_verify_proxy
+    import re
+    from datetime import datetime
+    import config
+
+    result = {"success": False, "error": "", "details": ""}
+
+    proxy = ""
+    if config.USE_PROXY:
+        proxy = resolve_and_verify_proxy(acc.get("proxy", ""), force_check=True)
+        if not proxy and acc.get("proxy"):
+            proxy = resolve_and_verify_proxy("", force_check=True)
+        if not proxy:
+            result["error"] = "нет доступных рабочих прокси"
+            return result
+
+    engine = VoteEngine()
+    try:
+        engine._create_driver(proxy=proxy)
+        if engine.login(acc["email"], acc["password"]):
+            engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
+            engine._random_delay(3, 5)
+
+            html = engine.driver.page_source
+            tbody_match = re.search(r'<tbody>(.*?)</tbody>', html, re.DOTALL | re.IGNORECASE)
+
+            if tbody_match:
+                tbody_html = tbody_match.group(1)
+                rows = re.findall(r'<tr[^>]*>(.*?)</tr>', tbody_html, re.DOTALL | re.IGNORECASE)
+
+                data_rows = []
+                for row in rows:
+                    cells = re.findall(r'<td[^>]*>(.*?)</td>', row, re.DOTALL | re.IGNORECASE)
+                    if len(cells) >= 4:
+                        data_rows.append(cells)
+
+                if data_rows:
+                    history_lines = []
+                    conn = get_db()
+                    for idx, cells in enumerate(data_rows[:5]):
+                        date_str = re.sub(r'<[^>]+>', '', cells[0]).strip()
+                        ip_str = re.sub(r'<[^>]+>', '', cells[1]).strip()
+                        nick_str = re.sub(r'<[^>]+>', '', cells[2]).strip()
+                        votes_count = re.sub(r'<[^>]+>', '', cells[3]).strip()
+                        status_str = re.sub(r'<[^>]+>', '', cells[4]).strip() if len(cells) > 4 else "активен"
+
+                        history_lines.append(
+                            f"`{idx+1}.` **{date_str}** | IP: `{ip_str}`\n"
+                            f"   Ник: `{nick_str}` | Голосов: `{votes_count}` | Статус: `{status_str}`"
+                        )
+
+                        parts = date_str.split(" ")[0].split("-")
+                        if len(parts) == 3:
+                            db_date_str = f"{parts[2]}-{parts[1]}-{parts[0]}"
+                            conn.execute(
+                                "UPDATE votes SET confirmed=1, confirmed_at=? "
+                                "WHERE account_id=? AND confirmed=0 AND voted_at LIKE ?",
+                                (datetime.now().isoformat(), acc["id"], f"{db_date_str}%")
+                            )
+
+                    conn.commit()
+                    result["success"] = True
+                    result["details"] = "\n\n".join(history_lines)
+                else:
+                    result["error"] = "История голосов пуста"
+            else:
+                result["error"] = "Не найдена таблица с голосами"
+        else:
+            result["error"] = engine.last_login_error or "Не удалось войти"
+        engine.close()
+    except Exception as e:
+        result["error"] = f"Ошибка — `{str(e)[:120]}`"
+        try:
+            engine.close()
+        except:
+            pass
+
+    return result
+
+
+async def show_admin_check_vote_list(client: Client, callback: CallbackQuery):
+    """Show list of accounts for checking votes"""
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов для проверки", show_alert=True)
+        return
+
+    text = (
+        "🔍 **Проверка голосов (Админ)**\n\n"
+        "Выберите аккаунт, для которого вы хотите проверить голос в истории MMOTOP:"
+    )
+
+    keyboard = InlineKeyboardMarkup([])
+    for acc in accounts:
+        btn_text = f"👤 {acc['nickname'] or acc['email']}"
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(btn_text, callback_data=f"admin_chk_vote_{acc['id']}")
+        ])
+
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton("◀ Назад к аккаунтам", callback_data="admin_accounts")
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def show_admin_screenshot_lk_list(client: Client, callback: CallbackQuery):
+    """Show list of accounts for taking screenshots"""
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов для скриншотов", show_alert=True)
+        return
+
+    text = (
+        "📸 **Скриншот ЛК (Админ)**\n\n"
+        "Выберите аккаунт, для которого вы хотите снять скриншот истории в ЛК MMOTOP:"
+    )
+
+    keyboard = InlineKeyboardMarkup([])
+    for acc in accounts:
+        btn_text = f"👤 {acc['nickname'] or acc['email']}"
+        keyboard.inline_keyboard.append([
+            InlineKeyboardButton(btn_text, callback_data=f"admin_scr_lk_{acc['id']}")
+        ])
+
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton("◀ Назад к аккаунтам", callback_data="admin_accounts")
+    ])
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
+
+
+async def handle_admin_check_vote(client: Client, callback: CallbackQuery):
+    """Start check vote process for a specific account"""
+    acc_id_str = callback.data.replace("admin_chk_vote_", "")
+    try:
+        acc_id = int(acc_id_str)
+    except ValueError:
+        await callback.answer("Неверный ID аккаунта", show_alert=True)
+        return
+
+    acc = get_account(acc_id)
+    if not acc:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        f"🔍 **Проверка голосов для {acc['nickname'] or acc['email']}...**\n\n"
+        "Бот заходит на сайт под этим аккаунтом и считывает историю.\n"
+        "Пожалуйста, подождите...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    res = await asyncio.to_thread(sync_check_admin_vote, acc)
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад к списку", callback_data="admin_check_vote_list")
+    ]])
+
+    if res["success"]:
+        text = (
+            f"✅ **Результат проверки {acc['email']}:**\n\n"
+            f"{res['details']}\n\n"
+            f"База данных обновлена."
+        )
+    else:
+        text = (
+            f"❌ **Результат проверки {acc['email']}:**\n\n"
+            f"Ошибка: {res['error']}"
+        )
+
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+async def handle_admin_screenshot_lk(client: Client, callback: CallbackQuery):
+    """Start screenshot creation for a specific account"""
+    acc_id_str = callback.data.replace("admin_scr_lk_", "")
+    try:
+        acc_id = int(acc_id_str)
+    except ValueError:
+        await callback.answer("Неверный ID аккаунта", show_alert=True)
+        return
+
+    acc = get_account(acc_id)
+    if not acc:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+
+    await callback.message.edit_text(
+        f"📸 **Создание скриншота для {acc['nickname'] or acc['email']}...**\n\n"
+        "Бот выполняет вход и сохраняет скриншот.\n"
+        "Пожалуйста, подождите (~20-30 секунд)...",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    await callback.answer()
+
+    res = await asyncio.to_thread(sync_run_screenshot_for_account, acc, acc_id)
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад к списку", callback_data="admin_screenshot_lk_list")
+    ]])
+
+    if res["success"]:
+        try:
+            await client.send_photo(
+                chat_id=callback.message.chat.id,
+                photo=res["filepath"],
+                caption=f"📸 **Скриншот ЛК для {acc['nickname'] or acc['email']}**",
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN
+            )
+            await callback.message.delete()
+        except Exception as pe:
+            await callback.message.edit_text(
+                f"✅ **Скриншот создан**, но не удалось отправить фото: `{pe}`\n"
+                f"Путь на сервере: `{res['filepath']}`",
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN
+            )
+    else:
+        if res.get("filepath") and os.path.exists(res["filepath"]):
+            try:
+                await client.send_photo(
+                    chat_id=callback.message.chat.id,
+                    photo=res["filepath"],
+                    caption=f"❌ **Ошибка ЛК для {acc['nickname'] or acc['email']}**\n"
+                            f"Ошибка: `{res['error']}`",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                await callback.message.delete()
+            except Exception as pe:
+                await callback.message.edit_text(
+                    f"❌ **Ошибка:** `{res['error']}`\n"
+                    f"Скриншот ошибки сохранен на сервере: `{res['filepath']}`",
+                    reply_markup=keyboard,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+        else:
+            await callback.message.edit_text(
+                f"❌ **Не удалось сделать скриншот**\n\n"
+                f"Ошибка: `{res['error']}`",
+                reply_markup=keyboard,
+                parse_mode=ParseMode.MARKDOWN
+            )
 
 
 # ─── SETUP ───
