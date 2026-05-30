@@ -1991,6 +1991,19 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
             )
             update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
 
+            # Notify the initiator (admin) chat if different from owner's chat
+            if chat_id != account.get("owner_tg_id"):
+                try:
+                    await client.send_message(
+                        chat_id,
+                        f"✅ **Голос отправлен!**\n"
+                        f"Аккаунт: `{account['email']}`\n"
+                        f"Ник: `{account.get('nickname', '')}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except:
+                    pass
+
             # Notify the account owner (if linked)
             if account.get("owner_tg_id"):
                 try:
@@ -2008,6 +2021,20 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
         else:
             update_account_after_vote(account["id"], success=False,
                                       error=result.get("error", ""))
+
+            # Notify the initiator (admin) chat if different from owner's chat
+            if chat_id != account.get("owner_tg_id"):
+                try:
+                    await client.send_message(
+                        chat_id,
+                        f"❌ **Ошибка голосования:**\n"
+                        f"Аккаунт: `{account['email']}`\n"
+                        f"Ник: `{account.get('nickname', '')}`\n"
+                        f"Ошибка: `{result.get('error', 'неизвестна')}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except:
+                    pass
 
             # Notify owner about error
             if account.get("owner_tg_id"):
