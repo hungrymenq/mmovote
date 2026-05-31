@@ -2289,7 +2289,20 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
     try:
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         
-        # 1. Check if git is initialized
+        # 1. Check if running inside Docker container
+        if os.path.exists('/.dockerenv'):
+            text = (
+                "🐳 **Бот запущен в Docker-контейнере**\n\n"
+                "Обновление через Telegram недоступно, так как код бота упакован внутрь Docker-образа.\n\n"
+                "Чтобы обновить бота, выполните в терминале на вашем сервере:\n"
+                "```bash\n"
+                "git pull && docker compose up -d --build\n"
+                "```"
+            )
+            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+            return
+
+        # 2. Check if git is initialized
         if not os.path.exists(os.path.join(project_root, ".git")):
             text = "❌ **Ошибка**: Папка проекта не является git-репозиторием.\nПожалуйста, настройте git или склонируйте проект заново."
             await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
