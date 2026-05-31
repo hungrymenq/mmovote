@@ -52,6 +52,19 @@ class VoteEngine:
         if not os.path.exists(termux_chrome) and os.path.exists(termux_chrome_alt):
             termux_chrome = termux_chrome_alt
 
+        # Linux/Docker path fallbacks
+        if not os.path.exists(termux_chrome):
+            for path in ("/usr/bin/chromium", "/usr/bin/chromium-browser"):
+                if os.path.exists(path):
+                    termux_chrome = path
+                    break
+
+        if not os.path.exists(termux_driver):
+            for path in ("/usr/bin/chromedriver", "/usr/lib/chromium/chromedriver"):
+                if os.path.exists(path):
+                    termux_driver = path
+                    break
+
         chrome_options = Options()
 
         # MUST use headless=new — X11 doesn't work on Termux Chromium 148 ARM64

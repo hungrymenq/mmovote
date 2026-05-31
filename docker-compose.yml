@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  mmovote-bot:
+    build: .
+    container_name: mmovote-bot
+    restart: unless-stopped
+    volumes:
+      - ./.env:/app/.env
+      - ./mmovote.db:/app/mmovote.db
+      - ./mmovote_bot.session:/app/mmovote_bot.session
+      - ./screenshots:/app/screenshots
+      - ./logs:/app/logs
+    environment:
+      - TZ=Europe/Moscow
+      - HEADLESS=True
