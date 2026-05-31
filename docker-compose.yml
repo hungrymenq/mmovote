@@ -5,8 +5,9 @@ services:
     build: .
     container_name: mmovote-bot
     restart: unless-stopped
+    env_file:
+      - .env
     volumes:
-      - ./.env:/app/.env
       - ./mmovote.db:/app/mmovote.db
       - ./mmovote_bot.session:/app/mmovote_bot.session
       - ./screenshots:/app/screenshots
