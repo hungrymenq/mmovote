@@ -993,7 +993,6 @@ async def prompt_user_proxy_menu(client: Client, callback: CallbackQuery):
 
     text = "⚙️ **Настройка личных прокси**\n\n"
     text += (
-        "💡 **Полезно:** Вы можете получить до 10 бесплатных прокси на [Webshare.io](https://www.webshare.io/) и привязать их сюда.\n\n"
         "Вы можете привязать свой прокси к каждому аккаунту.\n\n"
     )
     text += "**Ваши аккаунты:**\n"
