@@ -311,7 +311,7 @@ async def scheduled_vote():
     handlers.voting_in_progress = True
     
     try:
-        from db.models import get_active_accounts
+        from db.models import get_active_accounts, add_vote, update_account_after_vote, add_log
         accounts = get_active_accounts()
         
         if not accounts:
@@ -348,23 +348,159 @@ async def scheduled_vote():
                 except Exception as ex:
                     logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
         
-        engine = VoteEngine()
-        results = await asyncio.to_thread(
-            engine.run_all_active,
-            is_cancelled=lambda: not handlers.voting_in_progress
-        )
+        from engine.voter import VoteEngine
+        import random
         
+        results = []
+        for i, account in enumerate(accounts):
+            if not handlers.voting_in_progress:
+                logger.info("Voting run cancelled by user/admin, aborting loop...")
+                break
+                
+            # Send status update message to admins
+            admin_messages = []
+            if bot_app:
+                for admin_id in config.ADMIN_IDS:
+                    try:
+                        m = await bot_app.send_message(
+                            admin_id,
+                            f"⏳ **Голосование {i+1}/{len(accounts)}:** `{account['email']}`...",
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                        admin_messages.append((admin_id, m.id))
+                    except Exception as ex:
+                        logger.warning(f"Failed to notify admin {admin_id}: {ex}")
+
+            # Run vote for single account in a separate thread
+            engine = VoteEngine()
+            result = await asyncio.to_thread(
+                engine.run_account,
+                email=account["email"],
+                password=account["password"],
+                nickname=account.get("nickname", ""),
+                proxy=account.get("proxy", ""),
+                is_cancelled=lambda: not handlers.voting_in_progress
+            )
+
+            # Save result to DB and update admin messages
+            if result["success"]:
+                vote_id = add_vote(
+                    account_id=account["id"],
+                    server_id=config.SERVER_ID,
+                    nickname=account.get("nickname", ""),
+                    screenshot_path=result.get("screenshot", ""),
+                )
+                update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
+                result["vote_id"] = vote_id
+                result["account_email"] = account["email"]
+                
+                # Update admin messages to Success
+                if bot_app:
+                    for admin_id, msg_id in admin_messages:
+                        try:
+                            await bot_app.edit_message_text(
+                                chat_id=admin_id,
+                                message_id=msg_id,
+                                text=f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
+                                     f"👤 Аккаунт: `{account['email']}`\n"
+                                     f"🎮 Ник: `{account.get('nickname', '')}`\n"
+                                     f"🌐 IP: `{result.get('proxy', 'Без прокси')}`",
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        except Exception as ex:
+                            logger.warning(f"Failed to update admin message: {ex}")
+
+                # Notify owner
+                if account.get("owner_tg_id") and bot_app:
+                    try:
+                        await bot_app.send_message(
+                            account["owner_tg_id"],
+                            f"✅ **Голос отправлен!**\n\n"
+                            f"Аккаунт: `{account['email']}`\n"
+                            f"Ник: `{account.get('nickname', '')}`\n"
+                            f"Подтверждение через ~1 час.\n"
+                            f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса",
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to notify owner: {ex}")
+            else:
+                add_vote(
+                    account_id=account["id"],
+                    server_id=config.SERVER_ID,
+                    nickname=account.get("nickname", ""),
+                    error=result.get("error", ""),
+                )
+                update_account_after_vote(account["id"], success=False, error=result.get("error", ""))
+                
+                # Update admin messages to Failure
+                if bot_app:
+                    for admin_id, msg_id in admin_messages:
+                        try:
+                            await bot_app.edit_message_text(
+                                chat_id=admin_id,
+                                message_id=msg_id,
+                                text=f"❌ **Голосование {i+1}/{len(accounts)} — Ошибка!**\n\n"
+                                     f"👤 Аккаунт: `{account['email']}`\n"
+                                     f"🎮 Ник: `{account.get('nickname', '')}`\n"
+                                     f"⚠️ Ошибка: `{result.get('error', 'неизвестна')}`",
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        except Exception as ex:
+                            logger.warning(f"Failed to update admin message: {ex}")
+
+                # Notify owner about error
+                if account.get("owner_tg_id") and bot_app:
+                    try:
+                        if result.get("error") == "account_not_activated":
+                            from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+                            keyboard = InlineKeyboardMarkup([[
+                                InlineKeyboardButton("✅ Я активировал аккаунт", callback_data=f"activate_acc_{account['id']}")
+                            ]])
+                            await bot_app.send_message(
+                                account["owner_tg_id"],
+                                f"⚠️ **Внимание: Аккаунт не активирован на MMOTOP!**\n\n"
+                                f"Аккаунт: `{account['email']}`\n"
+                                f"Бот зафиксировал перенаправление на страницу `/profile` (это означает, что аккаунт не подтвержден по email/телефону).\n\n"
+                                f"**Голосование для этого аккаунта приостановлено.**\n"
+                                f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование.",
+                                reply_markup=keyboard,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        else:
+                            await bot_app.send_message(
+                                account["owner_tg_id"],
+                                f"❌ **Ошибка голосования**\n\n"
+                                f"Аккаунт: `{account['email']}`\n"
+                                f"Ник: `{account.get('nickname', '')}`\n"
+                                f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
+                                f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» в личном кабинете.",
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                    except Exception as ex:
+                        logger.warning(f"Failed to notify owner about error: {ex}")
+
+            results.append(result)
+            
+            # Non-blocking async sleep delay between accounts (skip for the last one)
+            if i < len(accounts) - 1 and handlers.voting_in_progress:
+                delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
+                logger.info(f"Waiting {delay}s before next account...")
+                for _ in range(delay):
+                    if not handlers.voting_in_progress:
+                        break
+                    await asyncio.sleep(1)
+
         successful = sum(1 for r in results if r["success"])
         failed = len(results) - successful
         
-        from db.models import add_log
         add_log(0, "scheduled_vote_complete",
                 f"Voted {successful}/{len(results)} accounts")
         
-        logger.info(f"⏰ Scheduled vote complete: {successful} OK, {failed} failed")
+        logger.info(f"⏰ Scheduled daily vote complete: {successful} OK, {failed} failed")
     finally:
         handlers.voting_in_progress = False
-    
+
     # Notify admins about completion
     if bot_app:
         from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
