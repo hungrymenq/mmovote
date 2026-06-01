@@ -545,8 +545,28 @@ class VoteEngine:
                 return result
 
             # Check if we have already voted today
-            page_text = self.driver.page_source
-            if "вы сможете проголосовать через" in page_text.lower() or "вы уже голосовали сегодня" in page_text.lower():
+            page_text_lower = self.driver.page_source.lower()
+            already_voted = False
+
+            # 1. Search inside alert/flash containers to avoid static rules false positives
+            alert_elements = self.driver.find_elements(By.CSS_SELECTOR, ".alert, .notice, .flash, .alert-danger, .alert-success, .alert-warning, .error")
+            for el in alert_elements:
+                try:
+                    el_text = el.text.lower()
+                    if "вы уже голосовали сегодня" in el_text or "вы сможете проголосовать через" in el_text:
+                        already_voted = True
+                        break
+                except:
+                    continue
+
+            # 2. As a fallback, search the page text but make sure it's not the static rules paragraph
+            if not already_voted:
+                if "вы сможете проголосовать через" in page_text_lower:
+                    already_voted = True
+                elif "вы уже голосовали сегодня" in page_text_lower and "если вы уже голосовали сегодня" not in page_text_lower:
+                    already_voted = True
+
+            if already_voted:
                 logger.info("ℹ️ Account has already voted today (timer/limitation found on page)")
                 result["success"] = True
                 result["already_voted"] = True
@@ -715,21 +735,50 @@ class VoteEngine:
                 logger.error(result["error"])
                 return result
 
-            # Wait for vote to register (polling for success keywords)
+            # Wait for vote to register (polling for success or redirect)
             confirmed = False
-            success_keywords = [
-                "голос принят",
-                "вы уже голосовали сегодня",
-                "вы сможете проголосовать через",
-                "информация о ваших голосах доступна",
-                "голос принят на обработку",
-                "важная информация"
-            ]
-            for _ in range(30):
+            redirected = False
+            redirect_time = 0
+            
+            for _ in range(50):  # Wait up to 15 seconds
+                current_url = self.driver.current_url.lower()
                 page_text = self.driver.page_source.lower()
-                if any(keyword in page_text for keyword in success_keywords):
-                    logger.info("✅ Vote confirmation detected in page source!")
-                    confirmed = True
+                
+                # Check if we redirected to the votes page
+                if "/users/votes" in current_url:
+                    redirected = True
+                    # Check if success banner has rendered in page source
+                    if "важная информация" in page_text or "голос принят" in page_text or "информация о ваших голосах" in page_text:
+                        logger.info("✅ Redirected to votes history and success message found!")
+                        confirmed = True
+                        break
+                    else:
+                        # Wait up to 3 seconds for content to load on the votes page
+                        redirect_time += 0.3
+                        if redirect_time > 3.0:
+                            logger.info("✅ Redirected to /users/votes but banner text not found, continuing anyway")
+                            confirmed = True
+                            break
+                        logger.info("Redirected to /users/votes, waiting for content to render...")
+                
+                # Check flash alerts on the current page (e.g. if we got blocked or success shows as flash on same page)
+                alert_elements = self.driver.find_elements(By.CSS_SELECTOR, ".alert, .notice, .flash, .alert-danger, .alert-success, .alert-warning, .error")
+                for el in alert_elements:
+                    try:
+                        el_text = el.text.lower()
+                        if any(kw in el_text for kw in ["голос принят", "важная информация", "информация о ваших голосах"]):
+                            logger.info(f"✅ Success flash banner detected: {el_text[:60]}")
+                            confirmed = True
+                            break
+                        if any(kw in el_text for kw in ["вы уже голосовали сегодня", "вы сможете проголосовать через"]):
+                            logger.info(f"ℹ️ Already voted flash banner detected: {el_text[:60]}")
+                            confirmed = True
+                            result["already_voted"] = True
+                            break
+                    except:
+                        continue
+                
+                if confirmed:
                     break
                 time.sleep(0.3)
 

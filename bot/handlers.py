@@ -422,6 +422,14 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         await callback.answer("⛔ Доступ только администратору", show_alert=True)
         return
 
+    if data == "admin_chk_vote_all":
+        await handle_admin_check_vote_all(client, callback)
+        return
+
+    if data == "admin_scr_lk_all":
+        await handle_admin_screenshot_all(client, callback)
+        return
+
     if data.startswith("admin_chk_vote_"):
         await handle_admin_check_vote(client, callback)
         return
@@ -2940,6 +2948,9 @@ async def show_admin_check_vote_list(client: Client, callback: CallbackQuery):
     )
 
     keyboard = InlineKeyboardMarkup([])
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton("🔍 Проверить все", callback_data="admin_chk_vote_all")
+    ])
     for acc in accounts:
         btn_text = f"👤 {acc['nickname'] or acc['email']}"
         keyboard.inline_keyboard.append([
@@ -2967,6 +2978,9 @@ async def show_admin_screenshot_lk_list(client: Client, callback: CallbackQuery)
     )
 
     keyboard = InlineKeyboardMarkup([])
+    keyboard.inline_keyboard.append([
+        InlineKeyboardButton("📸 Снять скриншоты для всех", callback_data="admin_scr_lk_all")
+    ])
     for acc in accounts:
         btn_text = f"👤 {acc['nickname'] or acc['email']}"
         keyboard.inline_keyboard.append([
@@ -3095,6 +3109,121 @@ async def handle_admin_screenshot_lk(client: Client, callback: CallbackQuery):
                 reply_markup=keyboard,
                 parse_mode=ParseMode.MARKDOWN
             )
+
+
+async def handle_admin_check_vote_all(client: Client, callback: CallbackQuery):
+    """Check vote history for all accounts in sequence"""
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов для проверки", show_alert=True)
+        return
+
+    await callback.answer()
+
+    status_lines = []
+    for acc in accounts:
+        status_lines.append(f"👤 {acc['nickname'] or acc['email']}: ⏳ Ожидание...")
+
+    status_text = "🔍 **Массовая проверка голосов...**\n\n" + "\n".join(status_lines)
+    msg = await callback.message.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад к списку", callback_data="admin_check_vote_list")
+    ]])
+
+    for idx, acc in enumerate(accounts):
+        status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: 🔄 Проверяем..."
+        status_text = "🔍 **Массовая проверка голосов...**\n\n" + "\n".join(status_lines)
+        try:
+            await msg.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            pass
+
+        res = await asyncio.to_thread(sync_check_admin_vote, acc)
+
+        if res["success"]:
+            status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: ✅ Голос найден"
+        else:
+            status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: ❌ Ошибка ({res['error']})"
+
+        status_text = "🔍 **Массовая проверка голосов...**\n\n" + "\n".join(status_lines)
+        try:
+            await msg.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            pass
+
+    status_text = "🔍 **Массовая проверка голосов завершена!**\n\n" + "\n".join(status_lines)
+    try:
+        await msg.edit_text(status_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        pass
+
+
+async def handle_admin_screenshot_all(client: Client, callback: CallbackQuery):
+    """Take screenshots of LK for all accounts in sequence"""
+    accounts = get_all_accounts()
+    if not accounts:
+        await callback.answer("Нет аккаунтов для скриншотов", show_alert=True)
+        return
+
+    await callback.answer()
+
+    status_lines = []
+    for acc in accounts:
+        status_lines.append(f"👤 {acc['nickname'] or acc['email']}: ⏳ Ожидание...")
+
+    status_text = "📸 **Массовое снятие скриншотов ЛК...**\n\n" + "\n".join(status_lines)
+    msg = await callback.message.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад к списку", callback_data="admin_screenshot_lk_list")
+    ]])
+
+    for idx, acc in enumerate(accounts):
+        status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: 🔄 Снимаем скриншот..."
+        status_text = "📸 **Массовое снятие скриншотов ЛК...**\n\n" + "\n".join(status_lines)
+        try:
+            await msg.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            pass
+
+        res = await asyncio.to_thread(sync_run_screenshot_for_account, acc, acc["id"])
+
+        if res["success"]:
+            status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: ✅ Скриншот готов"
+            try:
+                await client.send_photo(
+                    chat_id=callback.message.chat.id,
+                    photo=res["filepath"],
+                    caption=f"📸 **Скриншот ЛК для {acc['nickname'] or acc['email']}**",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+            except Exception as pe:
+                status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: ✅ Скриншот готов (ошибка отправки: {pe})"
+        else:
+            status_lines[idx] = f"👤 {acc['nickname'] or acc['email']}: ❌ Ошибка ({res['error']})"
+            if res.get("filepath") and os.path.exists(res["filepath"]):
+                try:
+                    await client.send_photo(
+                        chat_id=callback.message.chat.id,
+                        photo=res["filepath"],
+                        caption=f"❌ **Ошибка ЛК для {acc['nickname'] or acc['email']}**\nОшибка: `{res['error']}`",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                except:
+                    pass
+
+        status_text = "📸 **Массовое снятие скриншотов ЛК...**\n\n" + "\n".join(status_lines)
+        try:
+            await msg.edit_text(status_text, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            pass
+
+    status_text = "📸 **Массовое снятие скриншотов завершена!**\n\n" + "\n".join(status_lines)
+    try:
+        await msg.edit_text(status_text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        pass
 
 
 # ─── SETUP ───
