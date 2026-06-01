@@ -38,6 +38,7 @@ class VoteEngine:
         self.server_url = f"{config.MMOTOP_URL}/servers/{config.SERVER_ID}/votes/new"
         self.login_url = f"{config.MMOTOP_URL}/users/sign_in"
         self.last_login_error = ""
+        self._ext_dir = None
 
     def _create_driver(self, proxy: str = ""):
         """Create a stealth browser instance using standard webdriver.Chrome (no SeleniumBase — Termux ARM64 incompatible)"""
@@ -92,9 +93,12 @@ class VoteEngine:
 
         # Proxy handling
         if proxy and "@" in proxy:
-            # Authenticated proxy — inject MV2 extension for auto-auth
+            # Authenticated proxy — inject MV3 extension for auto-auth
             try:
-                ext_dir = os.path.abspath(os.path.join("downloaded_files", "proxy_auth_ext"))
+                import uuid
+                ext_id = uuid.uuid4().hex[:8]
+                ext_dir = os.path.abspath(os.path.join("downloaded_files", f"proxy_auth_ext_{ext_id}"))
+                self._ext_dir = ext_dir
                 os.makedirs(ext_dir, exist_ok=True)
 
                 # Parse proxy string: [scheme://]user:pass@host:port
@@ -105,10 +109,11 @@ class VoteEngine:
 
                 manifest = {
                     "version": "1.0.0",
-                    "manifest_version": 2,
+                    "manifest_version": 3,
                     "name": "Proxy Auth",
-                    "permissions": ["proxy", "tabs", "webRequest", "webRequestBlocking", "<all_urls>"],
-                    "background": {"scripts": ["background.js"]},
+                    "permissions": ["proxy", "webRequest", "webRequestAuthProvider"],
+                    "host_permissions": ["<all_urls>"],
+                    "background": {"service_worker": "background.js"},
                 }
                 import json
                 with open(os.path.join(ext_dir, "manifest.json"), "w") as f:
@@ -143,7 +148,7 @@ class VoteEngine:
                     f.write(bg_js)
 
                 chrome_options.add_argument(f"--load-extension={ext_dir}")
-                logger.info("Added proxy auth extension (MV2) for authenticated proxy")
+                logger.info(f"Added proxy auth extension (MV3) for authenticated proxy in {ext_dir}")
             except Exception as ext_ex:
                 logger.warning(f"Failed to create proxy auth extension: {ext_ex}")
                 # Fallback: use proxy-server with auth in URL (won't auto-auth but may prompt)
@@ -834,6 +839,14 @@ class VoteEngine:
             except:
                 pass
             self.driver = None
+            
+        if self._ext_dir and os.path.exists(self._ext_dir):
+            try:
+                import shutil
+                shutil.rmtree(self._ext_dir)
+                logger.info(f"Cleaned up temporary proxy extension directory: {self._ext_dir}")
+            except Exception as e:
+                logger.warning(f"Failed to clean up proxy extension directory {self._ext_dir}: {e}")
 
     def run_account(self, email: str, password: str, nickname: str,
                     proxy: str = "", take_screenshot: bool = False,

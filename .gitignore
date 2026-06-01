@@ -19,4 +19,6 @@ __pycache__
 *.egg-info
 dist/
 build/
+*.backup_*
+*backup*
 restart_info.json

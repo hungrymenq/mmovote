@@ -9,9 +9,10 @@ load_dotenv(_env_path)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
-API_ID = int(os.getenv("API_ID", "6"))
-API_HASH = os.getenv("API_HASH", "eb06d4abfb49dc3eeb1aeb98ae0f581e")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "https://github.com/hungrymenq/mmovote.git")
+API_ID_ENV = os.getenv("API_ID")
+API_ID = int(API_ID_ENV.strip()) if API_ID_ENV and API_ID_ENV.strip() else None
+API_HASH = os.getenv("API_HASH", "").strip() or None
+GITHUB_REPO = os.getenv("GITHUB_REPO", "")
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 PROXY_FILE = os.getenv("PROXY_FILE", "proxies.txt")
 USE_PROXY = os.getenv("USE_PROXY", "True").lower() in ("true", "1", "yes")
@@ -23,3 +24,5 @@ VOTE_DELAY_MIN = int(os.getenv("VOTE_DELAY_MIN", "2"))
 VOTE_DELAY_MAX = int(os.getenv("VOTE_DELAY_MAX", "5"))
 MMOTOP_URL = os.getenv("MMOTOP_URL", "https://all.mmotop.ru")
 SERVER_ID = os.getenv("SERVER_ID", "29150")
+GOLOGIN_API_KEY = os.getenv("GOLOGIN_API_KEY", "")
+DB_ENCRYPTION_KEY = os.getenv("DB_ENCRYPTION_KEY", "")

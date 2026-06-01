@@ -26,8 +26,8 @@ mkdir -p ~/projects
 # Перейти в неё
 cd ~/projects
 
-# Скачать проект с GitHub
-git clone https://github.com/hungrymenq/mmovote.git
+# Скачать проект из репозитория
+git clone https://github.com/yourusername/yourrepo.git
 
 # Перейти в папку проекта
 cd mmovote
@@ -81,7 +81,7 @@ VOTE_DELAY_MIN=45
 VOTE_DELAY_MAX=90
 SERVER_ID=29150
 MMOTOP_URL=https://all.mmotop.ru
-GITHUB_REPO=https://github.com/hungrymenq/mmovote.git
+GITHUB_REPO=https://github.com/yourusername/yourrepo.git
 ```
 
 Нажми `Ctrl+X` → `Y` → `Enter` чтобы сохранить.
@@ -208,12 +208,12 @@ chmod +x ~/.termux/boot/mmovote
 | `/vote_now` | Запустить голосование сейчас |
 | `/stop` | Остановить голосование |
 | `/status` | Статус всех аккаунтов |
-| `/update` | Обновить бота с GitHub (делает git pull) |
+| `/update` | Обновить бота из репозитория (делает git pull) |
 | `/report` | Отчет за сегодня |
 
 ## 10. Обновление бота
 
-Когда я обновлю код на GitHub, ты можешь обновить бота одной командой в Telegram:
+Когда код в репозитории обновится, ты можешь обновить бота одной командой в Telegram:
 
 ```
 /admin → «🔄 Обновить бота»

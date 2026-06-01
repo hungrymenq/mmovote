@@ -74,6 +74,7 @@ except Exception as patch_err:
 
 voting_in_progress = False
 voting_results = []
+voting_lock = asyncio.Lock()
 
 def create_app() -> Client:
     """Create and return the Pyrogram bot client"""
@@ -380,15 +381,18 @@ async def handle_callback(client: Client, callback: CallbackQuery):
             from db.models import get_db, get_account
             acc = get_account(acc_id)
             if acc:
-                conn = get_db()
-                conn.execute("UPDATE accounts SET status='active', last_vote=NULL WHERE id=?", (acc_id,))
-                conn.commit()
-                await callback.message.edit_text(
-                    f"✅ **Аккаунт `{acc['email']}` успешно активирован!**\n"
-                    f"Автоматическое голосование для него возобновлено. Бот попробует проголосовать при следующем запуске.",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-                await callback.answer("Аккаунт активирован", show_alert=True)
+                if acc.get("owner_tg_id") == user_id or await is_admin_user(user_id):
+                    conn = get_db()
+                    conn.execute("UPDATE accounts SET status='active', last_vote=NULL WHERE id=?", (acc_id,))
+                    conn.commit()
+                    await callback.message.edit_text(
+                        f"✅ **Аккаунт `{acc['email']}` успешно активирован!**\n"
+                        f"Автоматическое голосование для него возобновлено. Бот попробует проголосовать при следующем запуске.",
+                        parse_mode=ParseMode.MARKDOWN
+                    )
+                    await callback.answer("Аккаунт активирован", show_alert=True)
+                else:
+                    await callback.answer("⛔ У вас нет прав на этот аккаунт", show_alert=True)
             else:
                 await callback.answer("Аккаунт не найден", show_alert=True)
         except Exception as e:
@@ -1224,8 +1228,9 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
 
     if field in ("1", "пароль", "pass", "password"):
         if new_value:
+            from db.models import encrypt_password
             updates.append("password=?")
-            values.append(new_value)
+            values.append(encrypt_password(new_value))
             changed.append("пароль")
     elif field in ("2", "ник", "nick", "nickname", "name"):
         if new_value:
@@ -1233,9 +1238,10 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
             values.append(new_value)
             changed.append("ник")
     elif field in ("3", "всё", "все", "both", "all"):
+        from db.models import encrypt_password
         if new_value:
             updates.append("password=?")
-            values.append(new_value)
+            values.append(encrypt_password(new_value))
             changed.append("пароль")
         if new_value2:
             updates.append("nickname=?")
@@ -1249,7 +1255,7 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
                 n_val = subparts_temp[1].strip() if len(subparts_temp) > 1 else ""
                 if p_val:
                     updates.append("password=?")
-                    values.append(p_val)
+                    values.append(encrypt_password(p_val))
                     changed.append("пароль")
                 if n_val:
                     updates.append("nickname=?")
@@ -1837,8 +1843,9 @@ async def handle_edit_account_by_number(client: Client, message: Message, parts:
 
     if field in ("1", "пароль", "pass", "password"):
         if new_value:
+            from db.models import encrypt_password
             updates.append("password=?")
-            values.append(new_value)
+            values.append(encrypt_password(new_value))
             changed.append("пароль")
     elif field in ("2", "ник", "nick", "nickname", "name"):
         if new_value:
@@ -1846,9 +1853,10 @@ async def handle_edit_account_by_number(client: Client, message: Message, parts:
             values.append(new_value)
             changed.append("ник")
     elif field in ("3", "всё", "все", "both", "all"):
+        from db.models import encrypt_password
         if new_value:
             updates.append("password=?")
-            values.append(new_value)
+            values.append(encrypt_password(new_value))
             changed.append("пароль")
         if new_value2:
             updates.append("nickname=?")
@@ -1930,7 +1938,7 @@ async def prompt_assign_proxy(client: Client, callback: CallbackQuery):
 async def start_voting(client: Client, callback: CallbackQuery):
     global voting_in_progress, voting_results
 
-    if voting_in_progress:
+    if voting_in_progress or voting_lock.locked():
         await callback.answer("⚠️ Голосование уже запущено!", show_alert=True)
         return
 
@@ -1976,6 +1984,17 @@ async def start_voting(client: Client, callback: CallbackQuery):
 
 
 async def run_voting_async(client: Client, chat_id: int, accounts: list):
+    global voting_in_progress
+    await voting_lock.acquire()
+    voting_in_progress = True
+    try:
+        await _run_voting_impl(client, chat_id, accounts)
+    finally:
+        voting_in_progress = False
+        voting_lock.release()
+
+
+async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
     global voting_in_progress, voting_results
 
     engine = VoteEngine()
@@ -2347,7 +2366,7 @@ async def _clean_shutdown(client: Client):
 
 
 async def update_bot_from_github(client: Client, callback: CallbackQuery):
-    """Pull from GitHub and auto-restart if new code was pulled"""
+    """Pull from Git repository and auto-restart if new code was pulled"""
     await callback.message.edit_text("🔄 **Обновление бота...**", parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
     

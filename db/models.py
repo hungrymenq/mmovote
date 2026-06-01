@@ -4,13 +4,60 @@ SQLite-based, simple and portable for both VPS and Termux
 """
 import sqlite3
 import threading
+import logging
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
 import config
 
+logger = logging.getLogger("mmovote.db")
 _local = threading.local()
+
+
+def _get_or_create_encryption_key() -> bytes:
+    key = getattr(config, "DB_ENCRYPTION_KEY", "")
+    if not key:
+        from cryptography.fernet import Fernet
+        key = Fernet.generate_key().decode()
+        # Set config key dynamically
+        config.DB_ENCRYPTION_KEY = key
+        # Attempt to write it to .env so it persists
+        try:
+            env_path = Path(__file__).parent.parent / ".env"
+            if env_path.exists():
+                with open(env_path, "a", encoding="utf-8") as f:
+                    f.write(f"\nDB_ENCRYPTION_KEY={key}\n")
+                logger.info("Generated new DB_ENCRYPTION_KEY and appended to .env")
+        except Exception as e:
+            logger.warning(f"Failed to append generated DB_ENCRYPTION_KEY to .env: {e}")
+    return key.encode()
+
+
+def encrypt_password(password: str) -> str:
+    if not password:
+        return ""
+    try:
+        from cryptography.fernet import Fernet
+        key = _get_or_create_encryption_key()
+        f = Fernet(key)
+        return f.encrypt(password.encode()).decode()
+    except Exception as e:
+        logger.error(f"Encryption failed: {e}")
+        return password
+
+
+def decrypt_password(encrypted_password: str) -> str:
+    if not encrypted_password:
+        return ""
+    try:
+        from cryptography.fernet import Fernet
+        key = _get_or_create_encryption_key()
+        f = Fernet(key)
+        return f.decrypt(encrypted_password.encode()).decode()
+    except Exception:
+        # Fallback if the password is still in plaintext (backwards compatibility)
+        return encrypted_password
 
 
 def get_now() -> datetime:
@@ -94,6 +141,14 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT
         );
+
+        CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_tg_id);
+        CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
+        CREATE INDEX IF NOT EXISTS idx_accounts_last_vote ON accounts(last_vote);
+        CREATE INDEX IF NOT EXISTS idx_votes_account_id ON votes(account_id);
+        CREATE INDEX IF NOT EXISTS idx_votes_voted_at ON votes(voted_at);
+        CREATE INDEX IF NOT EXISTS idx_votes_confirmed ON votes(confirmed);
+        CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
     """)
     conn.commit()
 
@@ -111,10 +166,11 @@ def add_account(email: str, password: str, nickname: str = "",
                 server_id: str = "", proxy: str = "",
                 owner_tg_id: int = 0) -> int:
     conn = get_db()
+    encrypted_password = encrypt_password(password)
     c = conn.execute(
         "INSERT INTO accounts (email, password, nickname, server_id, proxy, owner_tg_id) "
         "VALUES (?, ?, ?, ?, ?, ?)",
-        (email, password, nickname, server_id or config.SERVER_ID, proxy, owner_tg_id)
+        (email, encrypted_password, nickname, server_id or config.SERVER_ID, proxy, owner_tg_id)
     )
     conn.commit()
     return c.lastrowid
@@ -123,7 +179,11 @@ def add_account(email: str, password: str, nickname: str = "",
 def get_account(account_id: int) -> Optional[dict]:
     conn = get_db()
     row = conn.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
-    return dict(row) if row else None
+    if row:
+        acc = dict(row)
+        acc["password"] = decrypt_password(acc["password"])
+        return acc
+    return None
 
 
 def get_all_accounts(status: str = "") -> list[dict]:
@@ -132,7 +192,13 @@ def get_all_accounts(status: str = "") -> list[dict]:
         rows = conn.execute("SELECT * FROM accounts WHERE status=? ORDER BY id", (status,)).fetchall()
     else:
         rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    return [dict(r) for r in rows]
+    
+    result = []
+    for r in rows:
+        acc = dict(r)
+        acc["password"] = decrypt_password(acc["password"])
+        result.append(acc)
+    return result
 
 
 def get_active_accounts() -> list[dict]:
@@ -144,9 +210,15 @@ def get_active_accounts() -> list[dict]:
         WHERE a.status = 'active'
         AND (a.last_vote IS NULL 
              OR date(a.last_vote) < ?)
-        ORDER BY a.last_vote ASC NULLS FIRST
+        ORDER BY CASE WHEN a.last_vote IS NULL THEN 0 ELSE 1 END, a.last_vote ASC
     """, (today,)).fetchall()
-    return [dict(r) for r in rows]
+    
+    result = []
+    for r in rows:
+        acc = dict(r)
+        acc["password"] = decrypt_password(acc["password"])
+        result.append(acc)
+    return result
 
 
 def update_account_status(account_id: int, status: str, votes_today: int = 0):
@@ -447,3 +519,10 @@ def get_setting(key: str, default: str = "") -> str:
     conn = get_db()
     row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
+
+
+def reset_daily_votes():
+    """Reset votes_today count to 0 for all accounts"""
+    conn = get_db()
+    conn.execute("UPDATE accounts SET votes_today = 0")
+    conn.commit()

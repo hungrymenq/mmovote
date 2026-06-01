@@ -294,7 +294,7 @@ async def scheduled_vote():
     logger.info("⏰ Starting scheduled daily voting...")
     
     from bot import handlers
-    if handlers.voting_in_progress:
+    if handlers.voting_in_progress or handlers.voting_lock.locked():
         logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
         if bot_app:
             for admin_id in config.ADMIN_IDS:
@@ -308,8 +308,17 @@ async def scheduled_vote():
                     logger.warning(f"Failed to notify admin {admin_id}: {ex}")
         return
 
+    await handlers.voting_lock.acquire()
     handlers.voting_in_progress = True
-    
+    try:
+        await _scheduled_vote_impl()
+    finally:
+        handlers.voting_in_progress = False
+        handlers.voting_lock.release()
+
+
+async def _scheduled_vote_impl():
+    from bot import handlers
     try:
         from db.models import get_active_accounts, add_vote, update_account_after_vote, add_log
         accounts = get_active_accounts()
@@ -590,7 +599,7 @@ async def scheduled_vote():
 
 def verify_votes_sync():
     """Check unconfirmed votes (older than 55 min) using voter engine (synchronous)"""
-    from db.models import get_unconfirmed_votes, confirm_vote, get_db, add_log
+    from db.models import get_unconfirmed_votes, confirm_vote, get_db, add_log, get_now
     import re
     import os
     from datetime import datetime, timedelta
@@ -665,7 +674,7 @@ def verify_votes_sync():
                         if found:
                             conn.execute(
                                 "UPDATE votes SET confirmed=1, confirmed_at=? WHERE id=?",
-                                (datetime.now().isoformat(), vote["id"])
+                                (get_now().isoformat(), vote["id"])
                             )
                             logger.info(f"✅ Background verified vote {vote['id']} date {target_date}")
                         else:
@@ -678,7 +687,7 @@ def verify_votes_sync():
                             # Strip milliseconds if present and too long
                             if "." in ts_str:
                                 ts_str = ts_str.split(".")[0]
-                            age = datetime.now() - datetime.fromisoformat(ts_str)
+                            age = get_now() - datetime.fromisoformat(ts_str)
                             if age > timedelta(hours=3):
                                 conn.execute(
                                     "UPDATE votes SET confirmed=0, error=? WHERE id=?",
@@ -828,8 +837,22 @@ def reschedule_voting_jobs():
     return success
 
 
+async def reset_daily_votes_task():
+    """Reset daily votes count at midnight Moscow time"""
+    logger.info("⏰ Resetting daily votes count for all accounts...")
+    try:
+        from db.models import reset_daily_votes
+        await asyncio.to_thread(reset_daily_votes)
+        logger.info("✅ Daily votes count reset complete")
+    except Exception as e:
+        logger.error(f"Error resetting daily votes count: {e}")
+
+
 async def start_bot_async():
     """Start the bot asynchronously and check for updates"""
+    if not config.API_ID or not config.API_HASH:
+        raise ValueError("❌ CRITICAL: API_ID and API_HASH must be configured in .env! Refer to README.md for instructions.")
+
     # Initialize database
     init_db()
     logger.info("✅ Database initialized")
@@ -916,6 +939,16 @@ async def start_bot_async():
         name="Daily screenshot cleanup task",
         replace_existing=True,
         misfire_grace_time=3600,  # 1 hour grace time
+    )
+    
+    # Schedule daily votes reset at midnight MSK
+    scheduler.add_job(
+        reset_daily_votes_task,
+        CronTrigger(hour=0, minute=0, timezone=msk_tz),
+        id="daily_votes_reset",
+        name="Daily votes reset task at midnight MSK",
+        replace_existing=True,
+        misfire_grace_time=3600,
     )
     
     scheduler.start()
