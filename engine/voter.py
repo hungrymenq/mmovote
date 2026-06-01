@@ -722,7 +722,8 @@ class VoteEngine:
                 "вы уже голосовали сегодня",
                 "вы сможете проголосовать через",
                 "информация о ваших голосах доступна",
-                "голос принят на обработку"
+                "голос принят на обработку",
+                "важная информация"
             ]
             for _ in range(30):
                 page_text = self.driver.page_source.lower()
@@ -732,19 +733,33 @@ class VoteEngine:
                     break
                 time.sleep(0.3)
 
+            # Ensure screenshot is taken for either success or failure
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            nick_clean = nickname.replace(" ", "_")[:20]
+            
             if not confirmed:
-                logger.warning("Vote confirmation not detected within timeout, proceeding anyway")
+                result["error"] = "Не удалось подтвердить голос: на странице не появилось сообщение 'Важная информация'"
+                logger.error(result["error"])
+                try:
+                    filename = f"fail_confirm_{nick_clean}_{ts}.png"
+                    filepath = os.path.join(SCREENSHOTS_DIR, filename)
+                    os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+                    self.driver.save_screenshot(filepath)
+                    logger.info(f"❌ Failed vote screenshot saved: {filepath}")
+                    result["screenshot"] = filepath
+                except Exception as sse:
+                    logger.warning(f"Failed to take fail screenshot: {sse}")
+                return result
 
-
-            if take_screenshot:
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                nick_clean = nickname.replace(" ", "_")[:20]
-                filename = f"vote_{nick_clean}_{ts}.png"
+            try:
+                filename = f"success_{nick_clean}_{ts}.png"
                 filepath = os.path.join(SCREENSHOTS_DIR, filename)
                 os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
                 self.driver.save_screenshot(filepath)
-                logger.info(f"✅ Screenshot saved: {filepath}")
+                logger.info(f"✅ Success screenshot saved: {filepath}")
                 result["screenshot"] = filepath
+            except Exception as sse:
+                logger.warning(f"Failed to take success screenshot: {sse}")
 
             result["success"] = True
             return result
@@ -869,17 +884,17 @@ class VoteEngine:
                         logger.error(f"Credentials/Account error, aborting retries: {login_err}")
                         return result
 
-                    # Otherwise delete proxy from database
+                    # Otherwise mark proxy as failed in database
                     if resolved_proxy:
                         try:
-                            from db.models import get_db, delete_proxy
+                            from db.models import get_db, update_proxy_status
                             conn = get_db()
                             row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                             if row:
-                                delete_proxy(row["id"])
-                                logger.info(f"Deleted non-working proxy: {resolved_proxy[:40]}")
+                                update_proxy_status(row["id"], "failed")
+                                logger.info(f"Marked non-working proxy as failed: {resolved_proxy[:40]}")
                         except Exception as db_err:
-                            logger.warning(f"Failed to delete proxy: {db_err}")
+                            logger.warning(f"Failed to mark proxy as failed: {db_err}")
 
                     logger.warning(f"Attempt {attempt + 1} failed: {login_err}. Retrying...")
                     result["error"] = login_err
@@ -898,17 +913,17 @@ class VoteEngine:
                     self.logout()
                     self.close()
 
-                    # Delete proxy from database after vote fail (including unactivated accounts to protect other runs)
+                    # Mark proxy as failed in database after vote fail (including unactivated accounts to protect other runs)
                     if resolved_proxy:
                         try:
-                            from db.models import get_db, delete_proxy
+                            from db.models import get_db, update_proxy_status
                             conn = get_db()
                             row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                             if row:
-                                delete_proxy(row["id"])
-                                logger.info(f"Deleted proxy after vote fail: {resolved_proxy[:40]}")
+                                update_proxy_status(row["id"], "failed")
+                                logger.info(f"Marked proxy as failed after vote fail: {resolved_proxy[:40]}")
                         except Exception as db_err:
-                            logger.warning(f"Failed to delete proxy: {db_err}")
+                            logger.warning(f"Failed to mark proxy as failed: {db_err}")
 
                     if vote_err == "account_not_activated":
                         result["error"] = vote_err
@@ -932,17 +947,17 @@ class VoteEngine:
                 logger.error(run_err)
                 self.close()
 
-                # Delete proxy from database after exception
+                # Mark proxy as failed in database after exception
                 if resolved_proxy:
                     try:
-                        from db.models import get_db, delete_proxy
+                        from db.models import get_db, update_proxy_status
                         conn = get_db()
                         row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (resolved_proxy,)).fetchone()
                         if row:
-                            delete_proxy(row["id"])
-                            logger.info(f"Deleted non-working proxy after exception: {resolved_proxy[:40]}")
+                            update_proxy_status(row["id"], "failed")
+                            logger.info(f"Marked non-working proxy as failed after exception: {resolved_proxy[:40]}")
                     except Exception as db_err:
-                        logger.warning(f"Failed to delete proxy: {db_err}")
+                        logger.warning(f"Failed to mark proxy as failed: {db_err}")
 
                 result["error"] = run_err
                 if attempt == max_attempts - 1:

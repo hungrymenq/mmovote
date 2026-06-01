@@ -1976,23 +1976,29 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
         if not voting_in_progress:
             break
 
-        # Notify admin
-        await client.send_message(
+        # Notify admin with placeholder status
+        status_msg = await client.send_message(
             chat_id,
             f"🔄 `{i+1}/{len(accounts)}`: {account['email']}",
             parse_mode=ParseMode.MARKDOWN
         )
 
-        # Run vote without screenshot (default)
+        # Run vote with screenshot
         result = await asyncio.to_thread(
             engine.run_account,
             email=account["email"],
             password=account["password"],
             nickname=account.get("nickname", ""),
             proxy=account.get("proxy", ""),
-            take_screenshot=False,
+            take_screenshot=True,
             is_cancelled=lambda: not voting_in_progress
         )
+
+        # Delete the status placeholder message
+        try:
+            await client.delete_messages(chat_id, status_msg.id)
+        except:
+            pass
 
         if result["success"]:
             vote_id = add_vote(
@@ -2005,28 +2011,50 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
             # Notify the initiator (admin) chat if different from owner's chat
             if chat_id != account.get("owner_tg_id"):
                 try:
-                    await client.send_message(
-                        chat_id,
+                    caption = (
                         f"✅ **Голос отправлен!**\n"
                         f"Аккаунт: `{account['email']}`\n"
-                        f"Ник: `{account.get('nickname', '')}`",
-                        parse_mode=ParseMode.MARKDOWN
+                        f"Ник: `{account.get('nickname', '')}`"
                     )
+                    if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                        await client.send_photo(
+                            chat_id=chat_id,
+                            photo=result["screenshot"],
+                            caption=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    else:
+                        await client.send_message(
+                            chat_id=chat_id,
+                            text=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
                 except:
                     pass
 
             # Notify the account owner (if linked)
             if account.get("owner_tg_id"):
                 try:
-                    await client.send_message(
-                        account["owner_tg_id"],
+                    caption = (
                         f"✅ **Голос отправлен!**\n\n"
                         f"Аккаунт: `{account['email']}`\n"
                         f"Ник: `{account.get('nickname', '')}`\n"
                         f"Подтверждение через ~1 час.\n"
-                        f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса",
-                        parse_mode=ParseMode.MARKDOWN
+                        f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса"
                     )
+                    if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                        await client.send_photo(
+                            chat_id=account["owner_tg_id"],
+                            photo=result["screenshot"],
+                            caption=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    else:
+                        await client.send_message(
+                            chat_id=account["owner_tg_id"],
+                            text=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
                 except:
                     pass
         else:
@@ -2036,14 +2064,25 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
             # Notify the initiator (admin) chat if different from owner's chat
             if chat_id != account.get("owner_tg_id"):
                 try:
-                    await client.send_message(
-                        chat_id,
+                    caption = (
                         f"❌ **Ошибка голосования:**\n"
                         f"Аккаунт: `{account['email']}`\n"
                         f"Ник: `{account.get('nickname', '')}`\n"
-                        f"Ошибка: `{result.get('error', 'неизвестна')}`",
-                        parse_mode=ParseMode.MARKDOWN
+                        f"Ошибка: `{result.get('error', 'неизвестна')}`"
                     )
+                    if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                        await client.send_photo(
+                            chat_id=chat_id,
+                            photo=result["screenshot"],
+                            caption=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    else:
+                        await client.send_message(
+                            chat_id=chat_id,
+                            text=caption,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
                 except:
                     pass
 
@@ -2054,27 +2093,49 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list):
                         keyboard = InlineKeyboardMarkup([[
                             InlineKeyboardButton("✅ Я активировал аккаунт", callback_data=f"activate_acc_{account['id']}")
                         ]])
-                        await client.send_message(
-                            account["owner_tg_id"],
+                        text = (
                             f"⚠️ **Внимание: Аккаунт не активирован на MMOTOP!**\n\n"
                             f"Аккаунт: `{account['email']}`\n"
                             f"Бот зафиксировал перенаправление на страницу `/profile` (это означает, что аккаунт не подтвержден по email/телефону).\n\n"
                             f"**Голосование для этого аккаунта приостановлено.**\n"
-                            f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование.",
-                            reply_markup=keyboard,
-                            parse_mode=ParseMode.MARKDOWN
+                            f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование."
                         )
+                        if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                            await client.send_photo(
+                                chat_id=account["owner_tg_id"],
+                                photo=result["screenshot"],
+                                caption=text,
+                                reply_markup=keyboard,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        else:
+                            await client.send_message(
+                                chat_id=account["owner_tg_id"],
+                                text=text,
+                                reply_markup=keyboard,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
                     else:
-                        await client.send_message(
-                            account["owner_tg_id"],
+                        text = (
                             f"❌ **Ошибка голосования**\n\n"
                             f"Аккаунт: `{account['email']}`\n"
                             f"Ник: `{account.get('nickname', '')}`\n"
                             f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
-                            f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» "
-                            f"в личном кабинете.",
-                            parse_mode=ParseMode.MARKDOWN
+                            f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» в личном кабинете."
                         )
+                        if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                            await client.send_photo(
+                                chat_id=account["owner_tg_id"],
+                                photo=result["screenshot"],
+                                caption=text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        else:
+                            await client.send_message(
+                                chat_id=account["owner_tg_id"],
+                                text=text,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
                 except:
                     pass
 

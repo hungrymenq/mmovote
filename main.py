@@ -113,8 +113,8 @@ async def pre_vote_proxy_check():
                 if is_ok:
                     update_proxy_status(p_item["id"], "working", ms)
                 else:
-                    logger.info(f"Deleting non-working proxy: {p_item['proxy']}")
-                    delete_proxy(p_item["id"])
+                    logger.info(f"Marking non-working proxy as failed: {p_item['proxy']}")
+                    update_proxy_status(p_item["id"], "failed")
                     
     # 3. Count working proxies after initial cleanup
     working_row = conn.execute("SELECT COUNT(*) as c FROM proxies WHERE status='working'").fetchone()
@@ -169,7 +169,7 @@ async def pre_vote_proxy_check():
                     if is_ok:
                         update_proxy_status(p_item["id"], "working", ms)
                     else:
-                        delete_proxy(p_item["id"])
+                        update_proxy_status(p_item["id"], "failed")
                         
         # Re-evaluate count of working proxies
         working_row = conn.execute("SELECT COUNT(*) as c FROM proxies WHERE status='working'").fetchone()
@@ -379,10 +379,18 @@ async def scheduled_vote():
                 password=account["password"],
                 nickname=account.get("nickname", ""),
                 proxy=account.get("proxy", ""),
+                take_screenshot=True,
                 is_cancelled=lambda: not handlers.voting_in_progress
             )
 
             # Save result to DB and update admin messages
+            if bot_app:
+                for admin_id, msg_id in admin_messages:
+                    try:
+                        await bot_app.delete_messages(chat_id=admin_id, message_ids=msg_id)
+                    except:
+                        pass
+
             if result["success"]:
                 vote_id = add_vote(
                     account_id=account["id"],
@@ -398,30 +406,51 @@ async def scheduled_vote():
                 if bot_app:
                     for admin_id, msg_id in admin_messages:
                         try:
-                            await bot_app.edit_message_text(
-                                chat_id=admin_id,
-                                message_id=msg_id,
-                                text=f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
-                                     f"👤 Аккаунт: `{account['email']}`\n"
-                                     f"🎮 Ник: `{account.get('nickname', '')}`\n"
-                                     f"🌐 IP: `{result.get('proxy', 'Без прокси')}`",
-                                parse_mode=ParseMode.MARKDOWN
+                            caption = (
+                                f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
+                                f"👤 Аккаунт: `{account['email']}`\n"
+                                f"🎮 Ник: `{account.get('nickname', '')}`\n"
+                                f"🌐 IP: `{result.get('proxy', 'Без прокси')}`"
                             )
+                            if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                                await bot_app.send_photo(
+                                    chat_id=admin_id,
+                                    photo=result["screenshot"],
+                                    caption=caption,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
+                            else:
+                                await bot_app.send_message(
+                                    chat_id=admin_id,
+                                    text=caption,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
                         except Exception as ex:
-                            logger.warning(f"Failed to update admin message: {ex}")
+                            logger.warning(f"Failed to send success to admin: {ex}")
 
                 # Notify owner
                 if account.get("owner_tg_id") and bot_app:
                     try:
-                        await bot_app.send_message(
-                            account["owner_tg_id"],
+                        caption = (
                             f"✅ **Голос отправлен!**\n\n"
                             f"Аккаунт: `{account['email']}`\n"
                             f"Ник: `{account.get('nickname', '')}`\n"
                             f"Подтверждение через ~1 час.\n"
-                            f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса",
-                            parse_mode=ParseMode.MARKDOWN
+                            f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса"
                         )
+                        if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                            await bot_app.send_photo(
+                                chat_id=account["owner_tg_id"],
+                                photo=result["screenshot"],
+                                caption=caption,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
+                        else:
+                            await bot_app.send_message(
+                                chat_id=account["owner_tg_id"],
+                                text=caption,
+                                parse_mode=ParseMode.MARKDOWN
+                            )
                     except Exception as ex:
                         logger.warning(f"Failed to notify owner: {ex}")
             else:
@@ -437,17 +466,27 @@ async def scheduled_vote():
                 if bot_app:
                     for admin_id, msg_id in admin_messages:
                         try:
-                            await bot_app.edit_message_text(
-                                chat_id=admin_id,
-                                message_id=msg_id,
-                                text=f"❌ **Голосование {i+1}/{len(accounts)} — Ошибка!**\n\n"
-                                     f"👤 Аккаунт: `{account['email']}`\n"
-                                     f"🎮 Ник: `{account.get('nickname', '')}`\n"
-                                     f"⚠️ Ошибка: `{result.get('error', 'неизвестна')}`",
-                                parse_mode=ParseMode.MARKDOWN
+                            caption = (
+                                f"❌ **Голосование {i+1}/{len(accounts)} — Ошибка!**\n\n"
+                                f"👤 Аккаунт: `{account['email']}`\n"
+                                f"🎮 Ник: `{account.get('nickname', '')}`\n"
+                                f"⚠️ Ошибка: `{result.get('error', 'неизвестна')}`"
                             )
+                            if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                                await bot_app.send_photo(
+                                    chat_id=admin_id,
+                                    photo=result["screenshot"],
+                                    caption=caption,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
+                            else:
+                                await bot_app.send_message(
+                                    chat_id=admin_id,
+                                    text=caption,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
                         except Exception as ex:
-                            logger.warning(f"Failed to update admin message: {ex}")
+                            logger.warning(f"Failed to send fail to admin: {ex}")
 
                 # Notify owner about error
                 if account.get("owner_tg_id") and bot_app:
@@ -457,26 +496,49 @@ async def scheduled_vote():
                             keyboard = InlineKeyboardMarkup([[
                                 InlineKeyboardButton("✅ Я активировал аккаунт", callback_data=f"activate_acc_{account['id']}")
                             ]])
-                            await bot_app.send_message(
-                                account["owner_tg_id"],
+                            text = (
                                 f"⚠️ **Внимание: Аккаунт не активирован на MMOTOP!**\n\n"
                                 f"Аккаунт: `{account['email']}`\n"
                                 f"Бот зафиксировал перенаправление на страницу `/profile` (это означает, что аккаунт не подтвержден по email/телефону).\n\n"
                                 f"**Голосование для этого аккаунта приостановлено.**\n"
-                                f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование.",
-                                reply_markup=keyboard,
-                                parse_mode=ParseMode.MARKDOWN
+                                f"Пожалуйста, зайдите на сайт MMOTOP, подтвердите ваш профиль, а затем нажмите кнопку ниже, чтобы вернуть его в автоголосование."
                             )
+                            if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                                await bot_app.send_photo(
+                                    chat_id=account["owner_tg_id"],
+                                    photo=result["screenshot"],
+                                    caption=text,
+                                    reply_markup=keyboard,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
+                            else:
+                                await bot_app.send_message(
+                                    chat_id=account["owner_tg_id"],
+                                    text=text,
+                                    reply_markup=keyboard,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
                         else:
-                            await bot_app.send_message(
-                                account["owner_tg_id"],
+                            text = (
                                 f"❌ **Ошибка голосования**\n\n"
                                 f"Аккаунт: `{account['email']}`\n"
                                 f"Ник: `{account.get('nickname', '')}`\n"
                                 f"Ошибка: `{result.get('error', 'неизвестна')}`\n\n"
-                                f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» в личном кабинете.",
-                                parse_mode=ParseMode.MARKDOWN
+                                f"Если ошибка повторяется — нажми «⚠️ Отправить алерт» в личном кабинете."
                             )
+                            if result.get("screenshot") and os.path.exists(result["screenshot"]):
+                                await bot_app.send_photo(
+                                    chat_id=account["owner_tg_id"],
+                                    photo=result["screenshot"],
+                                    caption=text,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
+                            else:
+                                await bot_app.send_message(
+                                    chat_id=account["owner_tg_id"],
+                                    text=text,
+                                    parse_mode=ParseMode.MARKDOWN
+                                )
                     except Exception as ex:
                         logger.warning(f"Failed to notify owner about error: {ex}")
 
