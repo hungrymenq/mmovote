@@ -485,7 +485,10 @@ async def show_admin_user_detail(client: Client, callback_or_message, target_tg_
             expiry_display = trial_until[:10]
     elif sub_until:
         if sub_until >= now_str:
-            expiry_display = sub_until[:10]
+            if sub_until.startswith("2099") or sub_until.startswith("22") or sub_until.startswith("21"):
+                expiry_display = "Бессрочно (Вечная)"
+            else:
+                expiry_display = sub_until[:10]
 
     status_display = "Активен" if (trial_until and trial_until >= now_str) or (sub_until and sub_until >= now_str) else "Истек"
     if target.get("status") == "banned":
@@ -517,7 +520,8 @@ async def show_admin_user_detail(client: Client, callback_or_message, target_tg_
          InlineKeyboardButton("🥈 Silver (15)", callback_data=f"adm_usr_setplan_standard_{target_tg_id}"),
          InlineKeyboardButton("🥇 Gold (50)", callback_data=f"adm_usr_setplan_premium_{target_tg_id}")],
         [InlineKeyboardButton("⚙ Лимит слотов", callback_data=f"adm_usr_setlimit_{target_tg_id}"),
-         InlineKeyboardButton("➕ Продлить 7д", callback_data=f"adm_usr_extend_7_{target_tg_id}")],
+         InlineKeyboardButton("➕ Продлить 7д", callback_data=f"adm_usr_extend_7_{target_tg_id}"),
+         InlineKeyboardButton("♾ Вечная", callback_data=f"adm_usr_extend_99999_{target_tg_id}")],
         [InlineKeyboardButton("❌ Сбросить подписку", callback_data=f"adm_usr_setplan_trial_{target_tg_id}")],
         [InlineKeyboardButton("◀ Назад к списку", callback_data="admin_users")]
     ])
@@ -874,7 +878,10 @@ async def get_user_cabinet_data(user_id: int) -> tuple[str, InlineKeyboardMarkup
             expiry_display = trial_until[:10]
     elif sub_until:
         if sub_until >= now_str:
-            expiry_display = sub_until[:10]
+            if sub_until.startswith("2099") or sub_until.startswith("22") or sub_until.startswith("21"):
+                expiry_display = "Бессрочно (Вечная)"
+            else:
+                expiry_display = sub_until[:10]
 
     status_display = "🟢 Активен" if (trial_until and trial_until >= now_str) or (sub_until and sub_until >= now_str) else "🔴 Истек / Требуется оплата"
     if user.get("status") == "banned":
@@ -1043,7 +1050,10 @@ async def user_subscription(client: Client, callback: CallbackQuery):
             expiry_display = trial_until[:10]
     elif sub_until:
         if sub_until >= now_str:
-            expiry_display = sub_until[:10]
+            if sub_until.startswith("2099") or sub_until.startswith("22") or sub_until.startswith("21"):
+                expiry_display = "Бессрочно (Вечная)"
+            else:
+                expiry_display = sub_until[:10]
 
     plan_names = {
         "trial": "Пробный (Trial)",
