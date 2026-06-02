@@ -26,3 +26,8 @@ MMOTOP_URL = os.getenv("MMOTOP_URL", "https://all.mmotop.ru")
 SERVER_ID = os.getenv("SERVER_ID", "29150")
 GOLOGIN_API_KEY = os.getenv("GOLOGIN_API_KEY", "")
 DB_ENCRYPTION_KEY = os.getenv("DB_ENCRYPTION_KEY", "")
+
+# Persistent Chromium profiles configuration
+PROFILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chromium_profiles")
+USE_PERSISTENT_PROFILES = os.getenv("USE_PERSISTENT_PROFILES", "True").lower() in ("true", "1", "yes")
+

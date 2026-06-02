@@ -134,7 +134,13 @@ def init_db():
             last_checked TIMESTAMP,
             response_time_ms INTEGER DEFAULT 0,
             assigned_to INTEGER DEFAULT 0,
-            last_used TIMESTAMP
+            last_used TIMESTAMP,
+            avg_latency_ms REAL DEFAULT 1000,
+            success_count INTEGER DEFAULT 0,
+            fail_count INTEGER DEFAULT 0,
+            last_latency_check TIMESTAMP,
+            score REAL DEFAULT 0,
+            jitter_ms REAL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS vote_log (
@@ -196,6 +202,21 @@ def init_db():
         conn.commit()
     except sqlite3.OperationalError:
         pass
+
+    # Migration: Add scoring columns to proxies table
+    for col, definition in [
+        ("avg_latency_ms", "REAL DEFAULT 1000"),
+        ("success_count", "INTEGER DEFAULT 0"),
+        ("fail_count", "INTEGER DEFAULT 0"),
+        ("last_latency_check", "TIMESTAMP"),
+        ("score", "REAL DEFAULT 0"),
+        ("jitter_ms", "REAL DEFAULT 0")
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE proxies ADD COLUMN {col} {definition}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     # Seed users table from accounts table (for backward compatibility)
     try:
@@ -430,27 +451,32 @@ def add_proxy(proxy_str: str, proxy_type: str = "http") -> bool:
 def get_proxies(status: str = "") -> list[dict]:
     conn = get_db()
     if status:
-        rows = conn.execute(
-            "SELECT * FROM proxies WHERE status=? ORDER BY last_checked ASC", (status,)
-        ).fetchall()
+        if status in ("working", "failed"):
+            rows = conn.execute(
+                "SELECT * FROM proxies WHERE status=? ORDER BY score DESC, last_checked ASC", (status,)
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM proxies WHERE status=? ORDER BY last_checked ASC", (status,)
+            ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM proxies ORDER BY status, last_checked ASC"
+            "SELECT * FROM proxies ORDER BY status, score DESC, last_checked ASC"
         ).fetchall()
     return [dict(r) for r in rows]
 
 
 def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
-    """Get a proxy that's confirmed working and hasn't been used recently"""
+    """Get a proxy that's confirmed working and hasn't been used recently, sorted by score"""
     conn = get_db()
-    # 1. Prefer working proxies that haven't been used in the last 24 hours
+    # 1. Prefer working proxies that haven't been used in the last 24 hours, sorted by score
     row = conn.execute("""
         SELECT proxy FROM proxies 
         WHERE status='working' 
         AND (last_used IS NULL OR datetime(last_used) < datetime('now', '-24 hours'))
         ORDER BY CASE WHEN type IN ('http', 'https') THEN 0 ELSE 1 END ASC,
-                 last_used ASC NULLS FIRST,
-                 response_time_ms ASC
+                 score DESC,
+                 last_used ASC NULLS FIRST
         LIMIT 1
     """).fetchone()
     
@@ -460,13 +486,13 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
     if strict_24h:
         return None
         
-    # 2. Fall back to any working proxy sorted by last_used ASC (least recently used)
+    # 2. Fall back to any working proxy sorted by score
     row = conn.execute("""
         SELECT proxy FROM proxies 
         WHERE status='working' 
         ORDER BY CASE WHEN type IN ('http', 'https') THEN 0 ELSE 1 END ASC,
-                 last_used ASC NULLS FIRST,
-                 response_time_ms ASC
+                 score DESC,
+                 last_used ASC NULLS FIRST
         LIMIT 1
     """).fetchone()
     return row["proxy"] if row else None
@@ -494,10 +520,57 @@ def update_proxy_last_used(proxy_str: str):
 
 def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
     conn = get_db()
-    conn.execute(
-        "UPDATE proxies SET status=?, last_checked=?, response_time_ms=? WHERE id=?",
-        (status, get_now().isoformat(), response_time, proxy_id)
-    )
+    row = conn.execute(
+        "SELECT success_count, fail_count, avg_latency_ms, jitter_ms FROM proxies WHERE id=?",
+        (proxy_id,)
+    ).fetchone()
+
+    success_count = 0
+    fail_count = 0
+    avg_latency_ms = 1000.0
+    jitter_ms = 0.0
+
+    if row:
+        success_count = row["success_count"] or 0
+        fail_count = row["fail_count"] or 0
+        avg_latency_ms = row["avg_latency_ms"] or 1000.0
+        jitter_ms = row["jitter_ms"] or 0.0
+
+    if status == "working":
+        success_count += 1
+        if response_time > 0:
+            if avg_latency_ms == 1000.0:
+                avg_latency_ms = float(response_time)
+            else:
+                avg_latency_ms = 0.7 * avg_latency_ms + 0.3 * float(response_time)
+            diff = abs(avg_latency_ms - float(response_time))
+            jitter_ms = 0.7 * jitter_ms + 0.3 * diff
+    elif status == "failed":
+        fail_count += 1
+        avg_latency_ms = min(avg_latency_ms + 500.0, 5000.0)
+
+    # Calculate score
+    total_attempts = success_count + fail_count
+    success_rate = (success_count / total_attempts) if total_attempts > 0 else 0.5
+
+    latency_score = 1000.0 / max(avg_latency_ms, 100.0)
+    reliability_score = success_rate * 30.0
+    penalty = fail_count * 5.0
+    stability_penalty = jitter_ms / 50.0
+
+    score = latency_score * 10.0 + reliability_score - penalty - stability_penalty
+
+    conn.execute("""
+        UPDATE proxies 
+        SET status=?, last_checked=?, response_time_ms=?,
+            success_count=?, fail_count=?, avg_latency_ms=?,
+            jitter_ms=?, score=?, last_latency_check=?
+        WHERE id=?
+    """, (
+        status, get_now().isoformat(), response_time,
+        success_count, fail_count, avg_latency_ms,
+        jitter_ms, score, get_now().isoformat(), proxy_id
+    ))
     conn.commit()
 
 

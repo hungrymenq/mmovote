@@ -847,44 +847,116 @@ async def pre_warm_sign_in_pages():
     """Daily cache pre-warming job at 01:30 MSK"""
     logger.info("⏰ Starting scheduled daily proxy and page cache pre-warming...")
     try:
-        from db.models import get_proxies
+        import socket
+        import ssl
         import requests
         import random
+        import time
+        from db.models import get_db, update_proxy_status
+        from utils.proxy import parse_proxy
 
-        # Get list of working proxies
-        all_proxies = [p["proxy"] for p in get_proxies() if p["status"] == "working"]
-        if not all_proxies:
-            logger.info("No working proxies available to pre-warm pages, skipping...")
-            return
+        # 1. Pre-resolve DNS for key hosts
+        hosts_to_resolve = ["all.mmotop.ru", "www.google.com", "mc.yandex.ru", "api.ipify.org", "httpbin.org"]
+        logger.info("Pre-resolving DNS for key hosts...")
+        for host in hosts_to_resolve:
+            try:
+                ip = socket.gethostbyname(host)
+                logger.info(f"DNS cached: {host} -> {ip}")
+            except Exception as de:
+                logger.warning(f"DNS resolve failed for {host}: {de}")
 
-        sample_size = min(len(all_proxies), 5)
-        selected_proxies = random.sample(all_proxies, sample_size)
-        logger.info(f"Selected {sample_size} proxies for pre-warming: {selected_proxies}")
+        # 2. Warm up TCP and TLS connection to all.mmotop.ru
+        logger.info("Performing TCP and TLS warmups to all.mmotop.ru...")
+        try:
+            ip = socket.gethostbyname("all.mmotop.ru")
+            sock = socket.create_connection((ip, 443), timeout=5)
+            sock.close()
+            logger.info("TCP socket pre-warmed successfully")
+        except Exception as te:
+            logger.warning(f"TCP warmup failed: {te}")
 
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection(("all.mmotop.ru", 443), timeout=5) as sock:
+                with ctx.wrap_socket(sock, server_hostname="all.mmotop.ru") as ssock:
+                    cert = ssock.getpeercert()
+            logger.info("TLS handshake pre-warmed successfully")
+        except Exception as tse:
+            logger.warning(f"TLS warmup failed: {tse}")
+
+        # 3. Fast TCP test & warm up of active proxies (working & untested)
+        conn = get_db()
+        active_proxies = conn.execute(
+            "SELECT id, proxy FROM proxies WHERE status IN ('working', 'untested')"
+        ).fetchall()
+
+        logger.info(f"Pre-warming and checking {len(active_proxies)} active proxies...")
+
+        def warm_and_test_proxy(p_id, p_str):
+            parsed = parse_proxy(p_str)
+            if not parsed:
+                return p_id, p_str, False, 0
+            
+            host = parsed["host"]
+            port = parsed["port"]
+            try:
+                start_time = time.time()
+                # Fast TCP port connection check
+                sock = socket.create_connection((host, port), timeout=4)
+                sock.close()
+                elapsed = int((time.time() - start_time) * 1000)
+                return p_id, p_str, True, elapsed
+            except Exception as e:
+                logger.debug(f"TCP check failed for proxy {p_str[:30]}: {e}")
+                return p_id, p_str, False, 0
+
+        # Perform checks in parallel in a thread pool
+        results = []
+        if active_proxies:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=20) as executor:
+                futures = [
+                    executor.submit(warm_and_test_proxy, r["id"], r["proxy"])
+                    for r in active_proxies
+                ]
+                for fut in futures:
+                    results.append(fut.result())
+            
+            # Update DB with results
+            for p_id, p_str, is_ok, ms in results:
+                if is_ok:
+                    update_proxy_status(p_id, "working", ms)
+                else:
+                    update_proxy_status(p_id, "failed")
+                    logger.info(f"Proxy marked failed during pre-warm: {p_str[:40]}")
+
+        # 4. Fetch sign_in page using top 5 working proxies to pre-warm page/Cloudflare cache
+        working_db_proxies = conn.execute(
+            "SELECT proxy FROM proxies WHERE status='working' ORDER BY score DESC LIMIT 5"
+        ).fetchall()
+
+        best_proxies = [r["proxy"] for r in working_db_proxies]
         url = f"{config.MMOTOP_URL}/users/sign_in"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
         }
 
-        # Helper to fetch page synchronously in thread pool
-        def fetch_page(proxy_str):
-            try:
-                proxies_dict = {}
-                if proxy_str:
-                    proxies_dict = {
-                        "http": proxy_str,
-                        "https": proxy_str
-                    }
-                r = requests.get(url, headers=headers, proxies=proxies_dict, timeout=15)
-                logger.info(f"Pre-warmed page via {proxy_str} status: {r.status_code}")
-                return True
-            except Exception as e:
-                logger.warning(f"Failed to pre-warm page via {proxy_str}: {e}")
-                return False
+        if best_proxies:
+            logger.info(f"Fetching sign_in page via top {len(best_proxies)} working proxies for page cache pre-warming...")
+            
+            def fetch_page(proxy_str):
+                try:
+                    proxies_dict = {"http": proxy_str, "https": proxy_str}
+                    r = requests.get(url, headers=headers, proxies=proxies_dict, timeout=10)
+                    logger.info(f"Page cache pre-warmed via {proxy_str[:30]} status: {r.status_code}")
+                    return True
+                except Exception as e:
+                    logger.debug(f"Failed to fetch sign_in page via {proxy_str[:30]}: {e}")
+                    return False
+            
+            await asyncio.gather(*[asyncio.to_thread(fetch_page, p) for p in best_proxies])
 
-        # Run fetches in parallel
-        await asyncio.gather(*[asyncio.to_thread(fetch_page, p) for p in selected_proxies])
-        logger.info("✅ Cache pre-warming task complete")
+        logger.info("✅ Advanced pre-warming task complete")
     except Exception as e:
         logger.error(f"Error in pre_warm_sign_in_pages: {e}")
 

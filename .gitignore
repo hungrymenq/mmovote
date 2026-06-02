@@ -22,3 +22,4 @@ build/
 *.backup_*
 *backup*
 restart_info.json
+chromium_profiles/

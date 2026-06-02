@@ -40,7 +40,7 @@ class VoteEngine:
         self.last_login_error = ""
         self._ext_dir = None
 
-    def _create_driver(self, proxy: str = ""):
+    def _create_driver(self, proxy: str = "", email: str = ""):
         """Create a stealth browser instance using standard webdriver.Chrome (no SeleniumBase — Termux ARM64 incompatible)"""
         from selenium import webdriver
         from selenium.webdriver.chrome.options import Options
@@ -90,6 +90,20 @@ class VoteEngine:
         # Lang / locale
         chrome_options.add_argument("--lang=ru")
         chrome_options.add_argument("--accept-lang=ru-RU,ru;q=0.9,en-US;q=0.8")
+
+        # Network Optimization: HTTP/2 & Keep-Alive connection reuse
+        chrome_options.add_argument("--enable-features=NetworkServiceInProcess2")
+        chrome_options.add_argument("--disable-features=NetworkService")
+        chrome_options.add_argument("--max-connections-per-host=8")
+        chrome_options.add_argument("--socket-reuse-policy=HARD")
+
+        # Persistent profile directory if enabled
+        if config.USE_PERSISTENT_PROFILES and email:
+            safe = email.replace("@", "_at_").replace(".", "_")
+            user_data_dir = os.path.join(config.PROFILES_DIR, safe)
+            os.makedirs(user_data_dir, exist_ok=True)
+            chrome_options.add_argument(f"--user-data-dir={user_data_dir}")
+            logger.info(f"Using persistent Chromium profile for {email} in {user_data_dir}")
 
         # Proxy handling
         if proxy and "@" in proxy:
@@ -446,7 +460,7 @@ class VoteEngine:
             logger.warning(f"Turnstile handling error: {e}")
             return False
 
-    def login(self, email: str, password: str) -> bool:
+    def login(self, email: str, password: str, clear_cookies: bool = False) -> bool:
         """Log in to all.mmotop.ru"""
         self.last_login_error = ""
         try:
@@ -459,12 +473,30 @@ class VoteEngine:
                 logger.error(self.last_login_error)
                 return False
 
+            # If requested, clear cookies and reload page to avoid session issues
+            if clear_cookies:
+                try:
+                    self.driver.delete_all_cookies()
+                    logger.info("Cleared cookies on retry request")
+                    self._safe_get(self.login_url, max_retries=2, delay_base=1)
+                except Exception as ce:
+                    logger.warning(f"Failed to clear cookies: {ce}")
+
+            # Check if already logged in (redirected away from sign_in)
+            if "sign_in" not in self.driver.current_url:
+                logger.info(f"Already logged in as {email} (redirected to {self.driver.current_url})")
+                return True
+
             # Wait for email field
             try:
                 email_field = WebDriverWait(self.driver, 15).until(
                     EC.presence_of_element_located((By.ID, "user_email"))
                 )
             except TimeoutException:
+                # Re-check if redirected in case of slower load/redirect
+                if "sign_in" not in self.driver.current_url:
+                    logger.info(f"Already logged in as {email} (late check, redirected to {self.driver.current_url})")
+                    return True
                 self.last_login_error = "Таймаут: поле email не найдено (страница не загрузилась/заблокирована)"
                 logger.error(self.last_login_error)
                 return False
@@ -931,8 +963,8 @@ class VoteEngine:
 
                 logger.info(f"=== Starting vote attempt {attempt + 1} for {email} ===")
 
-                # Create browser WITH verified proxy
-                self._create_driver(proxy=resolved_proxy or "")
+                # Create browser WITH verified proxy and profile
+                self._create_driver(proxy=resolved_proxy or "", email=email)
 
                 if resolved_proxy:
                     try:
@@ -941,8 +973,8 @@ class VoteEngine:
                     except Exception as e:
                         logger.warning(f"Failed to update proxy last_used: {e}")
 
-                # Login
-                if not self.login(email, password):
+                # Login (clear cookies if this is a retry attempt)
+                if not self.login(email, password, clear_cookies=(attempt > 0)):
                     login_err = self.last_login_error or "Login failed"
                     self.close()
 
@@ -988,7 +1020,8 @@ class VoteEngine:
                 vote_res = self.vote(nickname, take_screenshot=take_screenshot, is_final_attempt=(attempt == max_attempts - 1))
                 if not vote_res["success"]:
                     vote_err = vote_res.get("error", "Vote failed")
-                    self.logout()
+                    if not config.USE_PERSISTENT_PROFILES:
+                        self.logout()
                     self.close()
 
                     # Mark proxy as failed in database after vote fail (including unactivated accounts to protect other runs)
@@ -1015,7 +1048,8 @@ class VoteEngine:
                 # Success!
                 result = vote_res
                 result["proxy"] = resolved_proxy
-                self.logout()
+                if not config.USE_PERSISTENT_PROFILES:
+                    self.logout()
                 self.close()
                 logger.info(f"=== Finished {email}: success=True ===")
                 return result
