@@ -81,6 +81,14 @@ def get_db() -> sqlite3.Connection:
 def init_db():
     """Create tables if they don't exist"""
     conn = get_db()
+    try:
+        conn.execute("SELECT type FROM trial_abuse_prevention LIMIT 1")
+    except sqlite3.OperationalError:
+        try:
+            conn.execute("DROP TABLE IF EXISTS trial_abuse_prevention")
+            conn.commit()
+        except:
+            pass
     conn.executescript("""
         CREATE TABLE IF NOT EXISTS accounts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,8 +157,38 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_votes_voted_at ON votes(voted_at);
         CREATE INDEX IF NOT EXISTS idx_votes_confirmed ON votes(confirmed);
         CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            action TEXT NOT NULL,
+            details TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS trial_abuse_prevention (
+            type TEXT NOT NULL,
+            value TEXT NOT NULL,
+            first_tg_id INTEGER NOT NULL,
+            registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (type, value)
+        );
     """)
     conn.commit()
+
+    # Migration: Add columns to users table
+    for col, definition in [
+        ("trial_until", "TIMESTAMP"),
+        ("subscription_until", "TIMESTAMP"),
+        ("plan", "TEXT NOT NULL DEFAULT 'trial'"),
+        ("status", "TEXT NOT NULL DEFAULT 'active'"),
+        ("account_limit", "INTEGER DEFAULT 3")
+    ]:
+        try:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
 
     # Migration: Add last_used column if it does not exist
     try:
@@ -158,6 +196,17 @@ def init_db():
         conn.commit()
     except sqlite3.OperationalError:
         pass
+
+    # Seed users table from accounts table (for backward compatibility)
+    try:
+        conn.execute("""
+            INSERT OR IGNORE INTO users (tg_id, nickname, trial_until, plan)
+            SELECT DISTINCT owner_tg_id, 'User_' || owner_tg_id, ?, 'trial'
+            FROM accounts WHERE owner_tg_id > 0
+        """, ((get_now() + timedelta(days=7)).isoformat(),))
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to seed users from accounts: {e}")
 
 
 # ─── Account Operations ───
@@ -202,16 +251,23 @@ def get_all_accounts(status: str = "") -> list[dict]:
 
 
 def get_active_accounts() -> list[dict]:
-    """Get accounts that are ready to vote today"""
+    """Get accounts that are ready to vote today and belong to active subscribers/trials"""
     conn = get_db()
     today = get_now().strftime("%Y-%m-%d")
+    now_str = get_now().isoformat()
     rows = conn.execute("""
         SELECT a.* FROM accounts a
+        JOIN users u ON a.owner_tg_id = u.tg_id
         WHERE a.status = 'active'
+        AND u.status = 'active'
+        AND (
+            datetime(u.trial_until) >= datetime(?)
+            OR datetime(u.subscription_until) >= datetime(?)
+        )
         AND (a.last_vote IS NULL 
              OR date(a.last_vote) < ?)
         ORDER BY CASE WHEN a.last_vote IS NULL THEN 0 ELSE 1 END, a.last_vote ASC
-    """, (today,)).fetchall()
+    """, (now_str, now_str, today)).fetchall()
     
     result = []
     for r in rows:
@@ -465,19 +521,91 @@ def delete_all_proxies():
 
 # ─── User Operations ───
 
-def add_user(tg_id: int, nickname: str = "", is_admin: bool = False):
+def add_user(tg_id: int, nickname: str = "", is_admin: bool = False, trial_days: int = 7):
     conn = get_db()
-    conn.execute(
-        "INSERT OR IGNORE INTO users (tg_id, nickname, is_admin) VALUES (?, ?, ?)",
-        (tg_id, nickname, 1 if is_admin else 0)
-    )
-    conn.commit()
+    row = conn.execute("SELECT tg_id FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    if not row:
+        trial_until = (get_now() + timedelta(days=trial_days)).isoformat()
+        conn.execute(
+            "INSERT INTO users (tg_id, nickname, is_admin, trial_until, plan, status) VALUES (?, ?, ?, ?, 'trial', 'active')",
+            (tg_id, nickname, 1 if is_admin else 0, trial_until)
+        )
+        conn.commit()
+        # Seed log
+        try:
+            conn.execute(
+                "INSERT INTO audit_logs (user_id, action, details) VALUES (?, ?, ?)",
+                (tg_id, "user_registered", f"Trial plan activated until {trial_until}")
+            )
+            conn.commit()
+        except:
+            pass
+    else:
+        # User already exists, update name if needed
+        conn.execute(
+            "UPDATE users SET nickname=? WHERE tg_id=?",
+            (nickname, tg_id)
+        )
+        conn.commit()
 
 
 def get_user(tg_id: int) -> Optional[dict]:
     conn = get_db()
     row = conn.execute("SELECT * FROM users WHERE tg_id=?", (tg_id,)).fetchone()
     return dict(row) if row else None
+
+
+def update_user_subscription(tg_id: int, plan: str, sub_days: int, limit: Optional[int] = None):
+    conn = get_db()
+    sub_until = (get_now() + timedelta(days=sub_days)).isoformat()
+    if limit is not None:
+        conn.execute(
+            "UPDATE users SET plan=?, subscription_until=?, trial_until=NULL, account_limit=? WHERE tg_id=?",
+            (plan, sub_until, limit, tg_id)
+        )
+    else:
+        conn.execute(
+            "UPDATE users SET plan=?, subscription_until=?, trial_until=NULL WHERE tg_id=?",
+            (plan, sub_until, tg_id)
+        )
+    conn.commit()
+    limit_str = f", limit: {limit}" if limit is not None else ""
+    add_audit_log(tg_id, "subscription_updated", f"Plan: {plan}{limit_str}, active until {sub_until}")
+
+
+def ban_user(tg_id: int, ban: bool = True):
+    conn = get_db()
+    status = 'banned' if ban else 'active'
+    conn.execute(
+        "UPDATE users SET status=? WHERE tg_id=?",
+        (status, tg_id)
+    )
+    conn.commit()
+    add_audit_log(tg_id, "user_banned" if ban else "user_unbanned", f"Status set to {status}")
+
+
+def add_audit_log(user_id: int, action: str, details: str = ""):
+    try:
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO audit_logs (user_id, action, details) VALUES (?, ?, ?)",
+            (user_id, action, details)
+        )
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to write audit log: {e}")
+
+
+def get_user_accounts_count(tg_id: int) -> int:
+    conn = get_db()
+    row = conn.execute("SELECT COUNT(*) as count FROM accounts WHERE owner_tg_id=?", (tg_id,)).fetchone()
+    return row["count"] if row else 0
+
+
+def is_email_registered(email: str) -> bool:
+    conn = get_db()
+    row = conn.execute("SELECT id FROM accounts WHERE lower(email)=?", (email.strip().lower(),)).fetchone()
+    return row is not None
 
 
 def is_admin(tg_id: int) -> bool:
@@ -526,3 +654,58 @@ def reset_daily_votes():
     conn = get_db()
     conn.execute("UPDATE accounts SET votes_today = 0")
     conn.commit()
+
+
+def check_trial_abuse(type_str: str, value: str, tg_id: int) -> bool:
+    """
+    Returns True if this value (email or nickname) was previously registered by another user.
+    If not seen before, inserts it for the current user.
+    """
+    conn = get_db()
+    val_clean = value.strip().lower()
+    row = conn.execute(
+        "SELECT first_tg_id FROM trial_abuse_prevention WHERE type=? AND value=?",
+        (type_str, val_clean)
+    ).fetchone()
+    if row:
+        return row["first_tg_id"] != tg_id
+    
+    # Record it
+    conn.execute(
+        "INSERT INTO trial_abuse_prevention (type, value, first_tg_id) VALUES (?, ?, ?)",
+        (type_str, val_clean, tg_id)
+    )
+    conn.commit()
+    return False
+
+
+def is_value_active_elsewhere(type_str: str, value: str, tg_id: int) -> bool:
+    """Returns True if the email or nickname is currently registered by another user active in the accounts database"""
+    conn = get_db()
+    val_clean = value.strip().lower()
+    if type_str == "email":
+        row = conn.execute(
+            "SELECT owner_tg_id FROM accounts WHERE lower(email)=? AND owner_tg_id != ?",
+            (val_clean, tg_id)
+        ).fetchone()
+    else: # nickname
+        row = conn.execute(
+            "SELECT owner_tg_id FROM accounts WHERE lower(nickname)=? AND owner_tg_id != ?",
+            (val_clean, tg_id)
+        ).fetchone()
+    return row is not None
+
+
+def get_user_limit(tg_id: int) -> int:
+    """Returns account slot limit for a specific user ID, defaulting to 3"""
+    conn = get_db()
+    row = conn.execute("SELECT plan, account_limit FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    if row:
+        limit = row["account_limit"]
+        if limit is not None and limit > 0:
+            return limit
+        # Fallback
+        plan = row["plan"] or "trial"
+        limits = {"trial": 3, "start": 5, "standard": 15, "premium": 50}
+        return limits.get(plan.lower(), 3)
+    return 3

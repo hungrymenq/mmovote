@@ -358,14 +358,14 @@ async def _scheduled_vote_impl():
                     logger.warning(f"Failed to notify admin {admin_id} about daily start: {ex}")
         
         from engine.voter import VoteEngine
-        import random
         
         results = []
-        for i, account in enumerate(accounts):
+        sem = asyncio.Semaphore(2)
+
+        async def vote_for_account_task(i, account):
             if not handlers.voting_in_progress:
-                logger.info("Voting run cancelled by user/admin, aborting loop...")
-                break
-                
+                return {"success": False, "error": "Cancelled"}
+
             # Send status update message to admins
             admin_messages = []
             if bot_app:
@@ -380,17 +380,18 @@ async def _scheduled_vote_impl():
                     except Exception as ex:
                         logger.warning(f"Failed to notify admin {admin_id}: {ex}")
 
-            # Run vote for single account in a separate thread
+            # Run vote for single account in a separate thread, controlled by semaphore
             engine = VoteEngine()
-            result = await asyncio.to_thread(
-                engine.run_account,
-                email=account["email"],
-                password=account["password"],
-                nickname=account.get("nickname", ""),
-                proxy=account.get("proxy", ""),
-                take_screenshot=True,
-                is_cancelled=lambda: not handlers.voting_in_progress
-            )
+            async with sem:
+                result = await asyncio.to_thread(
+                    engine.run_account,
+                    email=account["email"],
+                    password=account["password"],
+                    nickname=account.get("nickname", ""),
+                    proxy=account.get("proxy", ""),
+                    take_screenshot=True,
+                    is_cancelled=lambda: not handlers.voting_in_progress
+                )
 
             # Save result to DB and update admin messages
             if bot_app:
@@ -413,7 +414,7 @@ async def _scheduled_vote_impl():
                 
                 # Update admin messages to Success
                 if bot_app:
-                    for admin_id, msg_id in admin_messages:
+                    for admin_id in config.ADMIN_IDS:
                         try:
                             caption = (
                                 f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
@@ -473,7 +474,7 @@ async def _scheduled_vote_impl():
                 
                 # Update admin messages to Failure
                 if bot_app:
-                    for admin_id, msg_id in admin_messages:
+                    for admin_id in config.ADMIN_IDS:
                         try:
                             caption = (
                                 f"❌ **Голосование {i+1}/{len(accounts)} — Ошибка!**\n\n"
@@ -549,20 +550,14 @@ async def _scheduled_vote_impl():
                                     parse_mode=ParseMode.MARKDOWN
                                 )
                     except Exception as ex:
-                        logger.warning(f"Failed to notify owner about error: {ex}")
-
-            results.append(result)
+                        logger.warning(f"Failed to notify owner of fail: {ex}")
             
-            # Non-blocking async sleep delay between accounts (skip for the last one)
-            if i < len(accounts) - 1 and handlers.voting_in_progress:
-                delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
-                logger.info(f"Waiting {delay}s before next account...")
-                for _ in range(delay):
-                    if not handlers.voting_in_progress:
-                        break
-                    await asyncio.sleep(1)
+            return result
 
-        successful = sum(1 for r in results if r["success"])
+        # Run all account tasks in parallel with the concurrency limit
+        results = await asyncio.gather(*[vote_for_account_task(i, account) for i, account in enumerate(accounts)])
+
+        successful = sum(1 for r in results if r and r.get("success"))
         failed = len(results) - successful
         
         add_log(0, "scheduled_vote_complete",
@@ -712,15 +707,15 @@ async def verify_votes():
 
 
 def cleanup_old_screenshots():
-    """Delete screenshots older than 7 days"""
+    """Delete screenshots older than 30 days"""
     try:
         folder = "screenshots"
         if not os.path.exists(folder):
             return
         
         now = time.time()
-        # 7 days in seconds
-        cutoff = now - (7 * 86400)
+        # 30 days in seconds
+        cutoff = now - (30 * 86400)
         
         deleted_count = 0
         for filename in os.listdir(folder):
@@ -738,7 +733,7 @@ def cleanup_old_screenshots():
                     logger.warning(f"Failed to delete old screenshot {filename}: {ex}")
                     
         if deleted_count > 0:
-            logger.info(f"🧹 Cleaned up {deleted_count} screenshots older than 7 days")
+            logger.info(f"🧹 Cleaned up {deleted_count} screenshots older than 30 days")
     except Exception as e:
         logger.error(f"Error during screenshots cleanup: {e}")
 
@@ -848,6 +843,52 @@ async def reset_daily_votes_task():
         logger.error(f"Error resetting daily votes count: {e}")
 
 
+async def pre_warm_sign_in_pages():
+    """Daily cache pre-warming job at 01:30 MSK"""
+    logger.info("⏰ Starting scheduled daily proxy and page cache pre-warming...")
+    try:
+        from db.models import get_proxies
+        import requests
+        import random
+
+        # Get list of working proxies
+        all_proxies = [p["proxy"] for p in get_proxies() if p["status"] == "working"]
+        if not all_proxies:
+            logger.info("No working proxies available to pre-warm pages, skipping...")
+            return
+
+        sample_size = min(len(all_proxies), 5)
+        selected_proxies = random.sample(all_proxies, sample_size)
+        logger.info(f"Selected {sample_size} proxies for pre-warming: {selected_proxies}")
+
+        url = f"{config.MMOTOP_URL}/users/sign_in"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        }
+
+        # Helper to fetch page synchronously in thread pool
+        def fetch_page(proxy_str):
+            try:
+                proxies_dict = {}
+                if proxy_str:
+                    proxies_dict = {
+                        "http": proxy_str,
+                        "https": proxy_str
+                    }
+                r = requests.get(url, headers=headers, proxies=proxies_dict, timeout=15)
+                logger.info(f"Pre-warmed page via {proxy_str} status: {r.status_code}")
+                return True
+            except Exception as e:
+                logger.warning(f"Failed to pre-warm page via {proxy_str}: {e}")
+                return False
+
+        # Run fetches in parallel
+        await asyncio.gather(*[asyncio.to_thread(fetch_page, p) for p in selected_proxies])
+        logger.info("✅ Cache pre-warming task complete")
+    except Exception as e:
+        logger.error(f"Error in pre_warm_sign_in_pages: {e}")
+
+
 async def start_bot_async():
     """Start the bot asynchronously and check for updates"""
     if not config.API_ID or not config.API_HASH:
@@ -947,6 +988,16 @@ async def start_bot_async():
         CronTrigger(hour=0, minute=0, timezone=msk_tz),
         id="daily_votes_reset",
         name="Daily votes reset task at midnight MSK",
+        replace_existing=True,
+        misfire_grace_time=3600,
+    )
+
+    # Schedule daily page pre-warming at 01:30 MSK
+    scheduler.add_job(
+        pre_warm_sign_in_pages,
+        CronTrigger(hour=1, minute=30, timezone=msk_tz),
+        id="page_pre_warming",
+        name="Daily page pre-warming task at 01:30 MSK",
         replace_existing=True,
         misfire_grace_time=3600,
     )

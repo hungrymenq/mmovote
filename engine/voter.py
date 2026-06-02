@@ -531,7 +531,7 @@ class VoteEngine:
             logger.error(f"Login error for {email}: {e}")
             return False
 
-    def vote(self, nickname: str, take_screenshot: bool = False) -> dict:
+    def vote(self, nickname: str, take_screenshot: bool = False, is_final_attempt: bool = False) -> dict:
         """
         Perform the voting process for a logged-in account.
         Returns: {"success": bool, "screenshot": path, "error": str}
@@ -783,6 +783,21 @@ class VoteEngine:
                     except:
                         continue
                 
+                # Check for visible countdown timer elements showing we already voted
+                if not confirmed:
+                    timer_elements = self.driver.find_elements(By.CSS_SELECTOR, ".vote-timer, [class*='timer'], [class*='countdown']")
+                    for el in timer_elements:
+                        try:
+                            if el.is_displayed():
+                                el_text = el.text.lower()
+                                if any(kw in el_text for kw in ["час", "мин", "сек", "до следующего"]) or ":" in el_text or any(char.isdigit() for char in el_text):
+                                    logger.info(f"ℹ️ Visible timer countdown detected: {el_text[:60]}")
+                                    confirmed = True
+                                    result["already_voted"] = True
+                                    break
+                        except:
+                            continue
+
                 if confirmed:
                     break
                 time.sleep(0.3)
@@ -794,15 +809,16 @@ class VoteEngine:
             if not confirmed:
                 result["error"] = "Не удалось подтвердить голос: на странице не появилось сообщение 'Важная информация'"
                 logger.error(result["error"])
-                try:
-                    filename = f"fail_confirm_{nick_clean}_{ts}.png"
-                    filepath = os.path.join(SCREENSHOTS_DIR, filename)
-                    os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
-                    self.driver.save_screenshot(filepath)
-                    logger.info(f"❌ Failed vote screenshot saved: {filepath}")
-                    result["screenshot"] = filepath
-                except Exception as sse:
-                    logger.warning(f"Failed to take fail screenshot: {sse}")
+                if take_screenshot and is_final_attempt:
+                    try:
+                        filename = f"fail_final_{nick_clean}_{ts}.png"
+                        filepath = os.path.join(SCREENSHOTS_DIR, filename)
+                        os.makedirs(SCREENSHOTS_DIR, exist_ok=True)
+                        self.driver.save_screenshot(filepath)
+                        logger.info(f"❌ Final failed vote screenshot saved: {filepath}")
+                        result["screenshot"] = filepath
+                    except Exception as sse:
+                        logger.warning(f"Failed to take final fail screenshot: {sse}")
                 return result
 
             try:
@@ -969,7 +985,7 @@ class VoteEngine:
                     result["error"] = "Отменено пользователем"
                     return result
 
-                vote_res = self.vote(nickname, take_screenshot=take_screenshot)
+                vote_res = self.vote(nickname, take_screenshot=take_screenshot, is_final_attempt=(attempt == max_attempts - 1))
                 if not vote_res["success"]:
                     vote_err = vote_res.get("error", "Vote failed")
                     self.logout()
