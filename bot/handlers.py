@@ -3132,16 +3132,137 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
         
         # 1. Check if running inside Docker container
         if os.path.exists('/.dockerenv'):
-            text = (
-                "🐳 **Бот запущен в Docker-контейнере**\n\n"
-                "Обновление через Telegram недоступно, так как код бота упакован внутрь Docker-образа.\n\n"
-                "Чтобы обновить бота, выполните в терминале на вашем сервере:\n"
-                "```bash\n"
-                "git pull && docker compose up -d --build\n"
-                "```"
-            )
-            await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
-            return
+            docker_sock = '/var/run/docker.sock'
+            if not os.path.exists(docker_sock):
+                text = (
+                    "🐳 **Бот запущен в Docker-контейнере**\n\n"
+                    "Автоматическое обновление отключено, так как сокет Docker не проброшен в контейнер.\n\n"
+                    "**Как включить автообновление:**\n"
+                    "Добавьте в ваш `docker-compose.yml` в раздел `volumes` строку:\n"
+                    "```yaml\n"
+                    "      - /var/run/docker.sock:/var/run/docker.sock\n"
+                    "```\n"
+                    "Затем перезапустите контейнер. После этого бот сможет обновляться сам прямо отсюда!"
+                )
+                await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+                return
+
+            await callback.message.edit_text("🐳 **Обнаружен Docker-сокет. Запуск обновления контейнера...**", parse_mode=ParseMode.MARKDOWN)
+            
+            try:
+                import socket
+                import json
+                import http.client
+                
+                class UnixHTTPConnection(http.client.HTTPConnection):
+                    def __init__(self, unix_socket_path):
+                        super().__init__('localhost')
+                        self.unix_socket_path = unix_socket_path
+                    def connect(self):
+                        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                        self.sock.connect(self.unix_socket_path)
+
+                def docker_api(method, path, body=None):
+                    conn = UnixHTTPConnection(docker_sock)
+                    headers = {"Content-Type": "application/json"}
+                    conn.request(method, path, json.dumps(body) if body else None, headers)
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    conn.close()
+                    if resp.status not in (200, 201, 202, 204):
+                        raise Exception(f"Docker API {resp.status}: {data.decode(errors='ignore')}")
+                    return json.loads(data.decode('utf-8')) if data else None
+
+                # Find hostname (container ID)
+                my_id = socket.gethostname()
+                my_info = docker_api("GET", f"/containers/{my_id}/json")
+                
+                # Extract host path
+                host_path = None
+                for m in my_info.get("Mounts", []):
+                    if m.get("Type") == "bind":
+                        dest = m.get("Destination", "")
+                        source = m.get("Source", "")
+                        if dest.startswith("/app"):
+                            if dest == "/app":
+                                host_path = source
+                                break
+                            else:
+                                host_path = os.path.dirname(source)
+                                break
+                
+                if not host_path:
+                    raise Exception("Не удалось определить путь к проекту на хосте из монтирований контейнера")
+                
+                logger.info(f"Detected host project path: {host_path}")
+                
+                await callback.message.edit_text(
+                    f"🐳 **Обнаружен путь к проекту:** `{host_path}`\n"
+                    "🔄 Загрузка Docker-образа для обновления...",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                
+                # Pull docker image (to make sure sibling container can run)
+                conn = UnixHTTPConnection(docker_sock)
+                conn.request("POST", "/images/create?fromImage=docker&tag=latest")
+                resp = conn.getcall = conn.getresponse()
+                resp.read()
+                conn.close()
+                if resp.status != 200:
+                    raise Exception(f"Не удалось загрузить образ docker:latest ({resp.status})")
+                
+                await callback.message.edit_text(
+                    f"🐳 **Образ загружен.**\n"
+                    "🚀 Запуск процесса обновления на хосте (git pull & rebuild)...",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                
+                # Create sibling container to run update
+                create_body = {
+                    "Image": "docker:latest",
+                    "Cmd": ["sh", "-c", "git stash && git pull && docker compose up -d --build"],
+                    "WorkingDir": host_path,
+                    "HostConfig": {
+                        "Binds": [
+                            f"{docker_sock}:{docker_sock}",
+                            f"{host_path}:{host_path}"
+                        ],
+                        "AutoRemove": True
+                    }
+                }
+                
+                create_res = docker_api("POST", "/containers/create", create_body)
+                sibling_id = create_res["Id"]
+                
+                # Start sibling
+                docker_api("POST", f"/containers/{sibling_id}/start")
+                
+                # Notify user and save restart info
+                await callback.message.edit_text(
+                    "♻️ **Процесс обновления запущен!**\n\n"
+                    "Бот скачивает файлы и пересобирает контейнер на хосте.\n"
+                    "Это займет около 10-30 секунд. Бот перезапустится автоматически.",
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                
+                try:
+                    restart_info_path = os.path.join(project_root, "restart_info.json")
+                    with open(restart_info_path, "w") as rf:
+                        json.dump({
+                            "chat_id": callback.message.chat.id,
+                            "message_id": callback.message.id
+                        }, rf)
+                except Exception as rex:
+                    logger.error(f"Failed to write restart_info: {rex}")
+                
+                await _clean_shutdown(client)
+                os._exit(0)
+                
+            except Exception as docker_ex:
+                logger.error(f"Docker socket update failed: {docker_ex}")
+                text = f"❌ **Ошибка обновления через Docker-сокет**:\n`{str(docker_ex)[:200]}`"
+                await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+                return
 
         # 2. Check if git is initialized
         if not os.path.exists(os.path.join(project_root, ".git")):
