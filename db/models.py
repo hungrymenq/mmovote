@@ -5,6 +5,7 @@ SQLite-based, simple and portable for both VPS and Termux
 import sqlite3
 import threading
 import logging
+import re
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
@@ -164,6 +165,12 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_votes_confirmed ON votes(confirmed);
         CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
 
+        -- Phase 3.1 composite indexes
+        CREATE INDEX IF NOT EXISTS idx_accounts_status_lastvote ON accounts(status, last_vote);
+        CREATE INDEX IF NOT EXISTS idx_proxies_status_score ON proxies(status, score DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created ON audit_logs(user_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_votes_confirmed_voted ON votes(confirmed, voted_at);
+
         CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER,
@@ -203,6 +210,35 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    # Phase 2.1 - Soft-delete support for accounts (deleted_at timestamp)
+    try:
+        conn.execute("ALTER TABLE accounts ADD COLUMN deleted_at TIMESTAMP")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+    # Phase 2.3 - admin_id on audit_logs (track which admin made a change)
+    try:
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN admin_id INTEGER")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+    # Phase 2.7 - Idempotent migration tracking table.
+    # version=1 is the initial schema state after the above ALTERs.
+    # Future migrations should INSERT a new version row inside their try/except.
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS schema_version (
+                version INTEGER PRIMARY KEY,
+                applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("INSERT OR IGNORE INTO schema_version (version) VALUES (1)")
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to create/seed schema_version: {e}")
+
     # Migration: Add scoring columns to proxies table
     for col, definition in [
         ("avg_latency_ms", "REAL DEFAULT 1000"),
@@ -217,6 +253,16 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass
+
+    # Backfill trial_until for existing users (set 7-day trial if NULL)
+    try:
+        conn.execute(
+            "UPDATE users SET trial_until = ? WHERE trial_until IS NULL",
+            ((get_now() + timedelta(days=7)).isoformat(),)
+        )
+        conn.commit()
+    except Exception as e:
+        logger.warning(f"Failed to backfill users.trial_until: {e}")
 
     # Seed users table from accounts table (for backward compatibility)
     try:
@@ -235,6 +281,10 @@ def init_db():
 def add_account(email: str, password: str, nickname: str = "",
                 server_id: str = "", proxy: str = "",
                 owner_tg_id: int = 0) -> int:
+    # Phase 2.4 - validate nickname: strip, length-limit, strip markdown/control chars
+    nickname = (nickname or "").strip()[:64]
+    nickname = re.sub(r'[\x00-\x1f*_`\[\]\\]', '', nickname)
+
     conn = get_db()
     encrypted_password = encrypt_password(password)
     c = conn.execute(
@@ -243,12 +293,22 @@ def add_account(email: str, password: str, nickname: str = "",
         (email, encrypted_password, nickname, server_id or config.SERVER_ID, proxy, owner_tg_id)
     )
     conn.commit()
-    return c.lastrowid
+    account_id = c.lastrowid
+    # Phase 2.3 - audit log for account creation
+    try:
+        add_audit_log(owner_tg_id, "account_added", f"account_id={account_id}, email={email}")
+    except Exception:
+        pass
+    return account_id
 
 
 def get_account(account_id: int) -> Optional[dict]:
+    # Phase 2.1 - exclude soft-deleted accounts
     conn = get_db()
-    row = conn.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+    row = conn.execute(
+        "SELECT * FROM accounts WHERE id=? AND status != 'deleted' AND deleted_at IS NULL",
+        (account_id,),
+    ).fetchone()
     if row:
         acc = dict(row)
         acc["password"] = decrypt_password(acc["password"])
@@ -257,12 +317,18 @@ def get_account(account_id: int) -> Optional[dict]:
 
 
 def get_all_accounts(status: str = "") -> list[dict]:
+    # Phase 2.1 - by default exclude soft-deleted accounts; pass status='deleted'
+    # explicitly if you want to inspect them.
     conn = get_db()
     if status:
-        rows = conn.execute("SELECT * FROM accounts WHERE status=? ORDER BY id", (status,)).fetchall()
+        rows = conn.execute(
+            "SELECT * FROM accounts WHERE status=? ORDER BY id", (status,)
+        ).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM accounts ORDER BY id").fetchall()
-    
+        rows = conn.execute(
+            "SELECT * FROM accounts WHERE status != 'deleted' AND deleted_at IS NULL ORDER BY id"
+        ).fetchall()
+
     result = []
     for r in rows:
         acc = dict(r)
@@ -272,7 +338,9 @@ def get_all_accounts(status: str = "") -> list[dict]:
 
 
 def get_active_accounts() -> list[dict]:
-    """Get accounts that are ready to vote today and belong to active subscribers/trials"""
+    """Get accounts that are ready to vote today and belong to active subscribers/trials."""
+    # Phase 2.1 - exclude soft-deleted accounts; the INNER JOIN with users also
+    # acts as a de-facto orphan check for accounts.owner_tg_id.
     conn = get_db()
     today = get_now().strftime("%Y-%m-%d")
     now_str = get_now().isoformat()
@@ -280,16 +348,17 @@ def get_active_accounts() -> list[dict]:
         SELECT a.* FROM accounts a
         JOIN users u ON a.owner_tg_id = u.tg_id
         WHERE a.status = 'active'
+        AND a.deleted_at IS NULL
         AND u.status = 'active'
         AND (
             datetime(u.trial_until) >= datetime(?)
             OR datetime(u.subscription_until) >= datetime(?)
         )
-        AND (a.last_vote IS NULL 
+        AND (a.last_vote IS NULL
              OR date(a.last_vote) < ?)
         ORDER BY CASE WHEN a.last_vote IS NULL THEN 0 ELSE 1 END, a.last_vote ASC
     """, (now_str, now_str, today)).fetchall()
-    
+
     result = []
     for r in rows:
         acc = dict(r)
@@ -351,10 +420,25 @@ def reset_all_account_statuses():
 
 
 def delete_account(account_id: int):
+    """Soft-delete an account: keep the row + its votes for audit, mark as 'deleted'."""
     conn = get_db()
-    conn.execute("DELETE FROM votes WHERE account_id=?", (account_id,))
-    conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+    # Look up the owner so we can write a meaningful audit log entry
+    owner_row = conn.execute(
+        "SELECT owner_tg_id FROM accounts WHERE id=?", (account_id,)
+    ).fetchone()
+    owner_tg_id = owner_row["owner_tg_id"] if owner_row else 0
+
+    conn.execute(
+        "UPDATE accounts SET status='deleted', deleted_at=? WHERE id=?",
+        (get_now().isoformat(), account_id),
+    )
     conn.commit()
+    # Phase 2.3 - audit the deletion (votes are intentionally NOT removed;
+    # FK is preserved so historical stats/audit trail remain intact)
+    try:
+        add_audit_log(owner_tg_id, "account_deleted", f"account_id={account_id}")
+    except Exception:
+        pass
 
 
 # ─── Vote Operations ───
@@ -435,16 +519,60 @@ def get_weekly_report() -> list[dict]:
 
 # ─── Proxy Operations ───
 
+def _normalize_proxy(proxy_str: str) -> Optional[str]:
+    """Parse 'ip:port[:user:pass]' and return a normalized string, or None on failure."""
+    if not proxy_str or not isinstance(proxy_str, str):
+        return None
+    s = proxy_str.strip()
+    if not s:
+        return None
+    # Strip optional scheme:// prefix (http://, socks5://, ...)
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    if any(ch.isspace() for ch in s):
+        return None
+    parts = s.split(":")
+    if len(parts) < 2 or len(parts) > 4:
+        return None
+    ip, port = parts[0].strip().lower(), parts[1].strip()
+    if not ip or not port.isdigit():
+        return None
+    port_i = int(port)
+    if port_i < 1 or port_i > 65535:
+        return None
+    if len(parts) == 2:
+        return f"{ip}:{port_i}"
+    user = parts[2].strip()
+    if not user:
+        return None
+    if len(parts) == 3:
+        return f"{ip}:{port_i}:{user}"
+    pwd = parts[3].strip()
+    if not pwd:
+        return None
+    return f"{ip}:{port_i}:{user}:{pwd}"
+
+
+_VALID_PROXY_TYPES = {"http", "https", "socks4", "socks5"}
+
+
 def add_proxy(proxy_str: str, proxy_type: str = "http") -> bool:
+    # Phase 2.5/2.6 - validate and normalize before insert
+    ptype = (proxy_type or "http").strip().lower()
+    if ptype not in _VALID_PROXY_TYPES:
+        return False
+    normalized = _normalize_proxy(proxy_str)
+    if not normalized:
+        return False
     conn = get_db()
     try:
         conn.execute(
             "INSERT OR IGNORE INTO proxies (proxy, type) VALUES (?, ?)",
-            (proxy_str, proxy_type)
+            (normalized, ptype),
         )
         conn.commit()
         return True
-    except:
+    except Exception:
         return False
 
 
@@ -502,10 +630,15 @@ def force_reset_all_accounts():
     """Forcefully reset all accounts' last_vote to NULL, votes_today to 0, and status to active"""
     conn = get_db()
     conn.execute("""
-        UPDATE accounts 
+        UPDATE accounts
         SET status='active', last_vote=NULL, votes_today=0
     """)
     conn.commit()
+    # Phase 2.3 - audit log
+    try:
+        add_audit_log(0, "force_reset_all_accounts", "All accounts reset to active")
+    except Exception:
+        pass
 
 
 def update_proxy_last_used(proxy_str: str):
@@ -561,7 +694,7 @@ def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
     score = latency_score * 10.0 + reliability_score - penalty - stability_penalty
 
     conn.execute("""
-        UPDATE proxies 
+        UPDATE proxies
         SET status=?, last_checked=?, response_time_ms=?,
             success_count=?, fail_count=?, avg_latency_ms=?,
             jitter_ms=?, score=?, last_latency_check=?
@@ -572,12 +705,26 @@ def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
         jitter_ms, score, get_now().isoformat(), proxy_id
     ))
     conn.commit()
+    # Phase 2.3 - audit log
+    try:
+        add_audit_log(
+            0,
+            "proxy_status_updated",
+            f"proxy_id={proxy_id}, status={status}, rt={response_time}ms, score={score:.2f}",
+        )
+    except Exception:
+        pass
 
 
 def delete_proxy(proxy_id: int):
     conn = get_db()
     conn.execute("DELETE FROM proxies WHERE id=?", (proxy_id,))
     conn.commit()
+    # Phase 2.3 - audit log
+    try:
+        add_audit_log(0, "proxy_deleted", f"proxy_id={proxy_id}")
+    except Exception:
+        pass
 
 
 def delete_failed_proxies():
@@ -628,7 +775,8 @@ def get_user(tg_id: int) -> Optional[dict]:
     return dict(row) if row else None
 
 
-def update_user_subscription(tg_id: int, plan: str, sub_days: int, limit: Optional[int] = None):
+def update_user_subscription(tg_id: int, plan: str, sub_days: int, limit: Optional[int] = None,
+                               admin_id: Optional[int] = None):
     conn = get_db()
     sub_until = (get_now() + timedelta(days=sub_days)).isoformat()
     if limit is not None:
@@ -643,10 +791,19 @@ def update_user_subscription(tg_id: int, plan: str, sub_days: int, limit: Option
         )
     conn.commit()
     limit_str = f", limit: {limit}" if limit is not None else ""
-    add_audit_log(tg_id, "subscription_updated", f"Plan: {plan}{limit_str}, active until {sub_until}")
+    # Phase 2.3 - record which admin made the change when known
+    try:
+        add_audit_log(
+            tg_id,
+            "subscription_updated",
+            f"Plan: {plan}{limit_str}, active until {sub_until}",
+            admin_id=admin_id,
+        )
+    except Exception:
+        pass
 
 
-def ban_user(tg_id: int, ban: bool = True):
+def ban_user(tg_id: int, ban: bool = True, admin_id: Optional[int] = None):
     conn = get_db()
     status = 'banned' if ban else 'active'
     conn.execute(
@@ -654,15 +811,24 @@ def ban_user(tg_id: int, ban: bool = True):
         (status, tg_id)
     )
     conn.commit()
-    add_audit_log(tg_id, "user_banned" if ban else "user_unbanned", f"Status set to {status}")
+    try:
+        add_audit_log(
+            tg_id,
+            "user_banned" if ban else "user_unbanned",
+            f"Status set to {status}",
+            admin_id=admin_id,
+        )
+    except Exception:
+        pass
 
 
-def add_audit_log(user_id: int, action: str, details: str = ""):
+def add_audit_log(user_id: int, action: str, details: str = "", admin_id: Optional[int] = None):
+    """Write an entry to audit_logs. Pass admin_id when an admin made the change."""
     try:
         conn = get_db()
         conn.execute(
-            "INSERT INTO audit_logs (user_id, action, details) VALUES (?, ?, ?)",
-            (user_id, action, details)
+            "INSERT INTO audit_logs (user_id, action, details, admin_id) VALUES (?, ?, ?, ?)",
+            (user_id, action, details, admin_id)
         )
         conn.commit()
     except Exception as e:
@@ -727,6 +893,11 @@ def reset_daily_votes():
     conn = get_db()
     conn.execute("UPDATE accounts SET votes_today = 0")
     conn.commit()
+    # Phase 2.3 - audit log (system action; no specific user/admin)
+    try:
+        add_audit_log(0, "daily_votes_reset", "All accounts votes_today reset to 0")
+    except Exception:
+        pass
 
 
 def check_trial_abuse(type_str: str, value: str, tg_id: int) -> bool:

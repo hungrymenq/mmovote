@@ -292,29 +292,64 @@ async def pre_vote_accounts_proxy_check():
 async def scheduled_vote():
     """Daily scheduled voting task"""
     logger.info("⏰ Starting scheduled daily voting...")
-    
-    from bot import handlers
-    if handlers.voting_in_progress or handlers.voting_lock.locked():
-        logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
+
+    # 1.3 — cross-process guard: refuse to run if a manual vote_now.py
+    # invocation (or another bot process) currently holds the lock file.
+    _VOTE_LOCK = '/tmp/mmovote_voting.lock'
+    _lock_fd = None
+    try:
+        _lock_fd = os.open(_VOTE_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.write(_lock_fd, str(os.getpid()).encode())
+    except FileExistsError:
+        logger.warning(
+            "Voting lock %s already held — another process is voting. Skipping scheduled run.",
+            _VOTE_LOCK,
+        )
         if bot_app:
             for admin_id in config.ADMIN_IDS:
                 try:
                     await bot_app.send_message(
                         admin_id,
-                        "⏰ **Ежедневное голосование пропущено**\n\nВ данный момент уже запущено другое голосование.",
-                        parse_mode=ParseMode.MARKDOWN
+                        "⏰ **Ежедневное голосование пропущено**\n\n"
+                        "Другой процесс уже выполняет голосование (файл-блокировка занят).",
+                        parse_mode=ParseMode.MARKDOWN,
                     )
                 except Exception as ex:
                     logger.warning(f"Failed to notify admin {admin_id}: {ex}")
-        return
+        return  # Lock not acquired — nothing to release.
 
-    await handlers.voting_lock.acquire()
-    handlers.voting_in_progress = True
+    # File lock is held from here. Guarantee it gets released on every exit path.
     try:
-        await _scheduled_vote_impl()
+        from bot import handlers
+        if handlers.voting_in_progress or handlers.voting_lock.locked():
+            logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
+            if bot_app:
+                for admin_id in config.ADMIN_IDS:
+                    try:
+                        await bot_app.send_message(
+                            admin_id,
+                            "⏰ **Ежедневное голосование пропущено**\n\nВ данный момент уже запущено другое голосование.",
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    except Exception as ex:
+                        logger.warning(f"Failed to notify admin {admin_id}: {ex}")
+            return
+
+        await handlers.voting_lock.acquire()
+        handlers.voting_in_progress = True
+        try:
+            await _scheduled_vote_impl()
+        finally:
+            handlers.voting_in_progress = False
+            handlers.voting_lock.release()
     finally:
-        handlers.voting_in_progress = False
-        handlers.voting_lock.release()
+        # Always release the cross-process file lock
+        try:
+            os.unlink(_VOTE_LOCK)
+        except FileNotFoundError:
+            pass
+        except OSError as oe:
+            logger.warning(f"Failed to release vote lock {_VOTE_LOCK}: {oe}")
 
 
 async def _scheduled_vote_impl():
@@ -1013,6 +1048,8 @@ async def start_bot_async():
         name="Pre-vote proxy check task",
         replace_existing=True,
         misfire_grace_time=1800,  # 30 min grace time
+        coalesce=True,
+        max_instances=1,
     )
     
     # Calculate pre-vote accounts proxy check time (15 min before)
@@ -1032,6 +1069,8 @@ async def start_bot_async():
         name="Pre-vote accounts proxy check task",
         replace_existing=True,
         misfire_grace_time=900,  # 15 min grace time
+        coalesce=True,
+        max_instances=1,
     )
     
     # Schedule daily voting
@@ -1042,6 +1081,8 @@ async def start_bot_async():
         name="Daily vote task",
         replace_existing=True,
         misfire_grace_time=7200,  # 2 hours grace time (highly resilient if bot was restarting/updating)
+        coalesce=True,
+        max_instances=1,
     )
     
     # Schedule daily screenshot cleanup
@@ -1052,6 +1093,8 @@ async def start_bot_async():
         name="Daily screenshot cleanup task",
         replace_existing=True,
         misfire_grace_time=3600,  # 1 hour grace time
+        coalesce=True,
+        max_instances=1,
     )
     
     # Schedule daily votes reset at midnight MSK
@@ -1062,6 +1105,8 @@ async def start_bot_async():
         name="Daily votes reset task at midnight MSK",
         replace_existing=True,
         misfire_grace_time=3600,
+        coalesce=True,
+        max_instances=1,
     )
 
     # Schedule daily page pre-warming at 01:30 MSK
@@ -1072,8 +1117,24 @@ async def start_bot_async():
         name="Daily page pre-warming task at 01:30 MSK",
         replace_existing=True,
         misfire_grace_time=3600,
+        coalesce=True,
+        max_instances=1,
     )
-    
+
+    # Schedule verify-votes task every 30 minutes, 03:00..23:30 MSK
+    # (intentionally excludes 00:00..02:30 to avoid clashing with daily_vote and
+    # proxy-check jobs that run in that window)
+    scheduler.add_job(
+        verify_votes,
+        CronTrigger(hour='3-23', minute='*/30', timezone=msk_tz),
+        id="verify_votes_job",
+        name="Verify votes task (every 30 min, 03:00-23:30 MSK)",
+        replace_existing=True,
+        misfire_grace_time=1800,
+        coalesce=True,
+        max_instances=1,
+    )
+
     scheduler.start()
     logger.info(f"✅ Scheduler started (pre-check {pre_hour:02d}:{pre_minute:02d} MSK, acc-check {acc_check_hour:02d}:{acc_check_minute:02d} MSK, daily voting {vote_hour:02d}:{vote_minute:02d} MSK, cleanup {cleanup_hour:02d}:{cleanup_minute:02d} MSK)")
     

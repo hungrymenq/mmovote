@@ -199,12 +199,23 @@ class VoteEngine:
         except Exception as cdpe:
             logger.warning(f"CDP stealth failed (non-fatal): {cdpe}")
 
+        # 1.1 — explicit timeouts: page load 60s, scripts 30s
+        try:
+            driver.set_page_load_timeout(60)
+            driver.set_script_timeout(30)
+        except Exception as te:
+            logger.warning(f"Failed to set timeouts (non-fatal): {te}")
+
         driver.set_window_size(1280, 720)
         return driver
 
     def _safe_get(self, url, max_retries=3, delay_base=2):
         """Navigate to a URL with retries on network/502/503/504/Cloudflare block errors"""
         for attempt in range(max_retries):
+            # 1.2 — check cancellation at the start of every retry iteration
+            if getattr(self, "_is_cancelled", None) and self._is_cancelled():
+                logger.info(f"Safe-get cancelled by user before attempt {attempt + 1}")
+                return False
             try:
                 logger.info(f"Navigating to {url} (attempt {attempt + 1}/{max_retries})...")
                 self.driver.get(url)
@@ -259,7 +270,7 @@ class VoteEngine:
                     logger.info(f"Retrying QapTcha solution (attempt {attempt + 1}/2)...")
                     try:
                         self.driver.execute_script("location.reload(true);")
-                    except:
+                    except Exception:
                         self.driver.refresh()
                     self._random_delay(3, 5)
 
@@ -275,7 +286,7 @@ class VoteEngine:
                     bg_slider = self.driver.find_element(By.CSS_SELECTOR, ".bgSlider")
                     bg_width = bg_slider.size["width"]
                     slider_width = slider.size["width"]
-                except:
+                except Exception:
                     bg_width = 300
                     slider_width = 50
                 distance = bg_width - slider_width + 10
@@ -318,7 +329,13 @@ class VoteEngine:
                 # Wait for QapTcha to unlock (hidden field gets populated with token)
                 solved = False
                 start_time = time.time()
+                _poll_iter = 0
                 while time.time() - start_time < 10.0:
+                    _poll_iter += 1
+                    # 1.2 — poll cancellation every ~5s (every 10 iterations of 0.5s sleep)
+                    if _poll_iter % 10 == 0 and getattr(self, "_is_cancelled", None) and self._is_cancelled():
+                        logger.info("QapTcha polling cancelled by user")
+                        return False
                     try:
                         hidden = self.driver.find_element(By.CSS_SELECTOR,
                             ".QapTcha input[type='hidden']")
@@ -326,7 +343,7 @@ class VoteEngine:
                         if val and len(val) > 0:
                             solved = True
                             break
-                    except:
+                    except Exception:
                         pass
                     time.sleep(0.5)
 
@@ -375,7 +392,7 @@ class VoteEngine:
                 turnstile_container = self.driver.find_element(
                     By.CSS_SELECTOR, ".cf-turnstile, [data-sitekey]"
                 )
-            except:
+            except Exception:
                 pass
 
             if not iframes and not turnstile_container:
@@ -593,7 +610,7 @@ class VoteEngine:
                     if "вы уже голосовали сегодня" in el_text or "вы сможете проголосовать через" in el_text:
                         already_voted = True
                         break
-                except:
+                except Exception:
                     continue
 
             # 2. As a fallback, search the page text but make sure it's not the static rules paragraph
@@ -653,9 +670,9 @@ class VoteEngine:
                             try:
                                 input_field = element.find_element(By.TAG_NAME, "input")
                                 break
-                            except:
+                            except Exception:
                                 pass
-                    except:
+                    except Exception:
                         continue
                         
                 if not input_field:
@@ -668,7 +685,7 @@ class VoteEngine:
                 # Try to wait until it's clickable
                 try:
                     WebDriverWait(self.driver, 5).until(EC.element_to_be_clickable(input_field))
-                except:
+                except Exception:
                     logger.warning("Input field not clickable according to EC, will try forcing interaction")
                 
                 # Clear and send keys
@@ -725,7 +742,7 @@ class VoteEngine:
                         if element.is_displayed():
                             vote_btn = element
                             break
-                    except:
+                    except Exception:
                         continue
                         
                 if not vote_btn:
@@ -812,7 +829,7 @@ class VoteEngine:
                             confirmed = True
                             result["already_voted"] = True
                             break
-                    except:
+                    except Exception:
                         continue
                 
                 # Check for visible countdown timer elements showing we already voted
@@ -827,7 +844,7 @@ class VoteEngine:
                                     confirmed = True
                                     result["already_voted"] = True
                                     break
-                        except:
+                        except Exception:
                             continue
 
                 if confirmed:
@@ -911,6 +928,10 @@ class VoteEngine:
         tried_proxies = set()
         
         result = {"success": False, "screenshot": "", "error": ""}
+
+        # Stash cancel-checker on the instance so internal helpers (_safe_get,
+        # _solve_qaptcha, etc.) can poll it without changing their signatures.
+        self._is_cancelled = is_cancelled
 
         from utils.proxy import resolve_and_verify_proxy
         from db.models import update_proxy_status

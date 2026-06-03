@@ -551,7 +551,7 @@ async def show_admin_user_detail(client: Client, callback_or_message, target_tg_
     ban_text = "🟢 Разбанить" if target.get("status") == "banned" else "🚫 Забанить"
     ban_action = f"adm_usr_unban_{target_tg_id}" if target.get("status") == "banned" else f"adm_usr_ban_{target_tg_id}"
 
-    keyboard = InlineKeyboardMarkup([
+    keyboard_rows = [
         [InlineKeyboardButton("➕ Добавить аккаунт", callback_data=f"adm_usr_addacc_{target_tg_id}"),
          InlineKeyboardButton(ban_text, callback_data=ban_action)],
         [InlineKeyboardButton("🥉 Bronze (5)", callback_data=f"adm_usr_setplan_start_{target_tg_id}"),
@@ -561,8 +561,23 @@ async def show_admin_user_detail(client: Client, callback_or_message, target_tg_
          InlineKeyboardButton("➕ Продлить 7д", callback_data=f"adm_usr_extend_7_{target_tg_id}"),
          InlineKeyboardButton("♾ Вечная", callback_data=f"adm_usr_extend_99999_{target_tg_id}")],
         [InlineKeyboardButton("❌ Сбросить подписку", callback_data=f"adm_usr_setplan_trial_{target_tg_id}")],
-        [InlineKeyboardButton("◀ Назад к списку", callback_data="admin_users")]
-    ])
+    ]
+    # FIX: add per-account management buttons (the main admin complaint)
+    if accounts:
+        keyboard_rows.append([InlineKeyboardButton("─── Аккаунты пользователя ───", callback_data="noop")])
+        for acc in accounts:
+            acc_id = acc["id"]
+            votes_now = acc.get("votes_today", 0)
+            acc_status = acc.get("status", "active")
+            acc_ban_label = "⛔" if acc_status == "banned" else "🚫"
+            keyboard_rows.append([
+                InlineKeyboardButton(f"🗑 #{acc_id}", callback_data=f"adm_usr_delacc_{acc_id}_{target_tg_id}"),
+                InlineKeyboardButton(f"🔄 #{acc_id} ({votes_now})", callback_data=f"adm_usr_resetacc_{acc_id}_{target_tg_id}"),
+                InlineKeyboardButton(f"{acc_ban_label} #{acc_id}", callback_data=f"adm_usr_banacc_{acc_id}_{target_tg_id}"),
+                InlineKeyboardButton(f"📊 #{acc_id}", callback_data=f"adm_usr_accvotes_{acc_id}_{target_tg_id}"),
+            ])
+    keyboard_rows.append([InlineKeyboardButton("◀ Назад к списку", callback_data="admin_users")])
+    keyboard = InlineKeyboardMarkup(keyboard_rows)
     
     if isinstance(callback_or_message, CallbackQuery):
         await callback_or_message.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
@@ -682,7 +697,7 @@ async def handle_admin_user_extend_callback(client: Client, callback: CallbackQu
 async def handle_admin_user_setlimit_callback(client: Client, callback: CallbackQuery):
     target_tg_id = int(callback.data.split("_")[3])
     set_setting("waiting_admin_setlimit_user", str(target_tg_id))
-    
+
     await callback.message.reply(
         f"⚙️ **Установка лимита слотов для пользователя {target_tg_id}**\n\n"
         f"Введите новое целое число лимита аккаунтов (например: `10`):",
@@ -691,6 +706,100 @@ async def handle_admin_user_setlimit_callback(client: Client, callback: Callback
         ]]),
         parse_mode=ParseMode.MARKDOWN
     )
+    await callback.answer()
+
+
+# ─── Per-account management callbacks (Phase 1 fix) ───
+
+async def handle_admin_user_delete_account_callback(client: Client, callback: CallbackQuery):
+    """Soft-delete an account belonging to a user (admin action)."""
+    parts = callback.data.split("_")
+    acc_id = int(parts[3])
+    target_tg_id = int(parts[4])
+
+    from db.models import get_account
+    acc = get_account(acc_id)
+    if not acc or acc.get("owner_tg_id") != target_tg_id:
+        await callback.answer("Аккаунт не найден или принадлежит другому юзеру", show_alert=True)
+        return
+
+    from db.models import delete_account
+    delete_account(acc_id)
+    add_audit_log(target_tg_id, "admin_deleted_account", f"acc_id={acc_id} email={acc.get('email','')}", admin_id=callback.from_user.id)
+
+    await callback.answer(f"✅ Аккаунт #{acc_id} удалён", show_alert=True)
+    await show_admin_user_detail(client, callback, target_tg_id)
+
+
+async def handle_admin_user_reset_account_callback(client: Client, callback: CallbackQuery):
+    """Reset votes_today for a specific account (force re-vote)."""
+    parts = callback.data.split("_")
+    acc_id = int(parts[3])
+    target_tg_id = int(parts[4])
+
+    from db.models import get_db
+    conn = get_db()
+    conn.execute("UPDATE accounts SET votes_today=0, last_vote=NULL WHERE id=?", (acc_id,))
+    conn.commit()
+
+    add_audit_log(target_tg_id, "admin_reset_account", f"acc_id={acc_id}", admin_id=callback.from_user.id)
+
+    await callback.answer(f"🔄 votes_today сброшен для аккаунта #{acc_id}", show_alert=True)
+    await show_admin_user_detail(client, callback, target_tg_id)
+
+
+async def handle_admin_user_ban_account_callback(client: Client, callback: CallbackQuery):
+    """Toggle per-account status between active/banned."""
+    parts = callback.data.split("_")
+    acc_id = int(parts[3])
+    target_tg_id = int(parts[4])
+
+    from db.models import get_account
+    acc = get_account(acc_id)
+    if not acc or acc.get("owner_tg_id") != target_tg_id:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+
+    new_status = "banned" if acc.get("status") != "banned" else "active"
+    from db.models import get_db
+    conn = get_db()
+    conn.execute("UPDATE accounts SET status=? WHERE id=?", (new_status, acc_id))
+    conn.commit()
+
+    add_audit_log(target_tg_id, f"admin_account_{new_status}", f"acc_id={acc_id}", admin_id=callback.from_user.id)
+
+    emoji = "⛔" if new_status == "banned" else "🟢"
+    await callback.answer(f"{emoji} Аккаунт #{acc_id} → {new_status}", show_alert=True)
+    await show_admin_user_detail(client, callback, target_tg_id)
+
+
+async def handle_admin_user_account_votes_callback(client: Client, callback: CallbackQuery):
+    """Show recent votes for a specific account."""
+    parts = callback.data.split("_")
+    acc_id = int(parts[3])
+    target_tg_id = int(parts[4])
+
+    from db.models import get_db
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT id, voted_at, confirmed, error FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 10",
+        (acc_id,),
+    ).fetchall()
+
+    if not rows:
+        text = f"📊 **История голосов для аккаунта #{acc_id}**\n\n_Нет голосов._"
+    else:
+        text = f"📊 **История голосов для аккаунта #{acc_id}** (последние 10)\n\n"
+        for r in rows:
+            v_id, voted_at, confirmed, error = r["id"], r["voted_at"], r["confirmed"], r["error"]
+            status = "✅" if confirmed else ("❌" if error else "⏳")
+            err = f" — {error[:50]}" if error else ""
+            text += f"{status} `#{v_id}` {voted_at}{err}\n"
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("◀ Назад к юзеру", callback_data=f"adm_usr_det_{target_tg_id}")
+    ]])
+    await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 
@@ -708,6 +817,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     set_setting(f"waiting_receipt_{user_id}", "")
     set_setting("waiting_admin_search_user", "")
     set_setting("waiting_admin_add_account", "")
+    set_setting("waiting_admin_setlimit_user", "")  # FIX: state-leak (was missing)
 
     if data.startswith("shoot_acc_"):
         try:
@@ -771,7 +881,9 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         return
 
     if data.startswith("buy_plan_"):
-        await buy_plan_checkout(client, callback)
+        # FIX: buy_plan_checkout was never defined; stub prevents NameError
+        logger.warning(f"buy_plan_* callback received but not implemented: {data!r}")
+        await callback.answer("Покупка тарифа в разработке. Используйте '💳 Купить подписку'.", show_alert=True)
         return
 
     if data.startswith("submit_receipt_"):
@@ -821,6 +933,26 @@ async def handle_callback(client: Client, callback: CallbackQuery):
 
     if data.startswith("adm_usr_extend_"):
         await handle_admin_user_extend_callback(client, callback)
+        return
+
+    if data.startswith("adm_usr_delacc_"):
+        await handle_admin_user_delete_account_callback(client, callback)
+        return
+
+    if data.startswith("adm_usr_resetacc_"):
+        await handle_admin_user_reset_account_callback(client, callback)
+        return
+
+    if data.startswith("adm_usr_banacc_"):
+        await handle_admin_user_ban_account_callback(client, callback)
+        return
+
+    if data.startswith("adm_usr_accvotes_"):
+        await handle_admin_user_account_votes_callback(client, callback)
+        return
+
+    if data == "noop":
+        await callback.answer()
         return
 
     if data == "admin_chk_vote_all":
