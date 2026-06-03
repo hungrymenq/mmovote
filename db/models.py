@@ -837,13 +837,21 @@ def add_audit_log(user_id: int, action: str, details: str = "", admin_id: Option
 
 def get_user_accounts_count(tg_id: int) -> int:
     conn = get_db()
-    row = conn.execute("SELECT COUNT(*) as count FROM accounts WHERE owner_tg_id=?", (tg_id,)).fetchone()
+    row = conn.execute(
+        "SELECT COUNT(*) as count FROM accounts "
+        "WHERE owner_tg_id=? AND (status != 'deleted' AND deleted_at IS NULL)",
+        (tg_id,)
+    ).fetchone()
     return row["count"] if row else 0
 
 
 def is_email_registered(email: str) -> bool:
     conn = get_db()
-    row = conn.execute("SELECT id FROM accounts WHERE lower(email)=?", (email.strip().lower(),)).fetchone()
+    row = conn.execute(
+        "SELECT id FROM accounts "
+        "WHERE lower(email)=? AND (status != 'deleted' AND deleted_at IS NULL)",
+        (email.strip().lower(),)
+    ).fetchone()
     return row is not None
 
 
@@ -929,12 +937,14 @@ def is_value_active_elsewhere(type_str: str, value: str, tg_id: int) -> bool:
     val_clean = value.strip().lower()
     if type_str == "email":
         row = conn.execute(
-            "SELECT owner_tg_id FROM accounts WHERE lower(email)=? AND owner_tg_id != ?",
+            "SELECT owner_tg_id FROM accounts "
+            "WHERE lower(email)=? AND owner_tg_id != ? AND (status != 'deleted' AND deleted_at IS NULL)",
             (val_clean, tg_id)
         ).fetchone()
     else: # nickname
         row = conn.execute(
-            "SELECT owner_tg_id FROM accounts WHERE lower(nickname)=? AND owner_tg_id != ?",
+            "SELECT owner_tg_id FROM accounts "
+            "WHERE lower(nickname)=? AND owner_tg_id != ? AND (status != 'deleted' AND deleted_at IS NULL)",
             (val_clean, tg_id)
         ).fetchone()
     return row is not None

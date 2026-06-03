@@ -249,10 +249,6 @@ class VoteEngine:
             logger.info(f"Retrying page load in {sleep_time:.1f}s...")
             time.sleep(sleep_time)
             
-        try:
-            self.driver.get(url)
-        except:
-            pass
         return False
 
     def _random_delay(self, min_s: float = 1.0, max_s: float = 3.0):
@@ -482,7 +478,10 @@ class VoteEngine:
         self.last_login_error = ""
         try:
             logger.info(f"Logging in: {email}")
-            self._safe_get(self.login_url, max_retries=3, delay_base=2)
+            if not self._safe_get(self.login_url, max_retries=3, delay_base=2):
+                self.last_login_error = "Не удалось загрузить страницу входа (отменено или ошибка сети)"
+                logger.error(self.last_login_error)
+                return False
 
             # Check for Cloudflare direct block
             if "Just a moment..." in self.driver.title or "Cloudflare" in self.driver.title:
@@ -495,7 +494,10 @@ class VoteEngine:
                 try:
                     self.driver.delete_all_cookies()
                     logger.info("Cleared cookies on retry request")
-                    self._safe_get(self.login_url, max_retries=2, delay_base=1)
+                    if not self._safe_get(self.login_url, max_retries=2, delay_base=1):
+                        self.last_login_error = "Не удалось загрузить страницу входа после очистки cookies"
+                        logger.error(self.last_login_error)
+                        return False
                 except Exception as ce:
                     logger.warning(f"Failed to clear cookies: {ce}")
 
@@ -590,7 +592,10 @@ class VoteEngine:
         try:
             # Navigate to vote page
             logger.info(f"Navigating to vote page: {self.server_url}")
-            self._safe_get(self.server_url, max_retries=3, delay_base=3)
+            if not self._safe_get(self.server_url, max_retries=3, delay_base=3):
+                result["error"] = "Не удалось загрузить страницу голосования (отменено или ошибка сети)"
+                logger.error(result["error"])
+                return result
 
             # Check if redirected to profile (means account is not activated)
             if "/profile" in self.driver.current_url:

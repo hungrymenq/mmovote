@@ -132,8 +132,25 @@ def check_proxy(proxy_str: str, timeout: int = 10) -> tuple:
                 elapsed = int((time.time() - start) * 1000)
                 if resp.status_code == 200:
                     ip = resp.text.strip()[:40]
-                    logger.debug(f"Proxy works via {proto}: {ip} ({elapsed}ms)")
-                    return True, elapsed, ip, proto
+                    logger.debug(f"Proxy works generally via {proto}: {ip} ({elapsed}ms)")
+                    
+                    # Target website specific latency check
+                    try:
+                        mmotop_url = f"{config.MMOTOP_URL}/"
+                        headers = {
+                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+                        }
+                        mmotop_start = time.time()
+                        mmotop_resp = requests.get(mmotop_url, headers=headers, proxies=proxies, timeout=8)
+                        
+                        # Accept 200, 301, 302, or 403 (Cloudflare challenge) as confirmation that the proxy successfully reached the website
+                        if mmotop_resp.status_code in (200, 301, 302, 403):
+                            mmotop_elapsed = int((time.time() - mmotop_start) * 1000)
+                            logger.debug(f"Proxy successfully connected to MMOTOP via {proto} with target latency {mmotop_elapsed}ms")
+                            return True, mmotop_elapsed, ip, proto
+                    except Exception as mmotop_err:
+                        logger.warning(f"Proxy {test_str[:30]} works generally, but failed to reach MMOTOP: {mmotop_err}")
+                        continue
             except Exception:
                 continue
 

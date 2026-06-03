@@ -295,7 +295,8 @@ async def scheduled_vote():
 
     # 1.3 — cross-process guard: refuse to run if a manual vote_now.py
     # invocation (or another bot process) currently holds the lock file.
-    _VOTE_LOCK = '/tmp/mmovote_voting.lock'
+    import tempfile
+    _VOTE_LOCK = os.path.join(tempfile.gettempdir(), 'mmovote_voting.lock')
     _lock_fd = None
     try:
         _lock_fd = os.open(_VOTE_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -344,6 +345,11 @@ async def scheduled_vote():
             handlers.voting_lock.release()
     finally:
         # Always release the cross-process file lock
+        if _lock_fd is not None:
+            try:
+                os.close(_lock_fd)
+            except OSError as ce:
+                logger.warning(f"Failed to close lock file descriptor: {ce}")
         try:
             os.unlink(_VOTE_LOCK)
         except FileNotFoundError:
@@ -666,7 +672,7 @@ def verify_votes_sync():
                 if not proxy:
                     logger.warning(f"No working proxies available for verifying {email}, skipping...")
                     continue
-            engine._create_driver(proxy=proxy)
+            engine._create_driver(proxy=proxy, email=email)
             
             if engine.login(email, password):
                 engine._safe_get(f"{config.MMOTOP_URL}/users/votes")
