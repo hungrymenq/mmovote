@@ -31,3 +31,5 @@ DB_ENCRYPTION_KEY = os.getenv("DB_ENCRYPTION_KEY", "")
 PROFILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chromium_profiles")
 USE_PERSISTENT_PROFILES = os.getenv("USE_PERSISTENT_PROFILES", "True").lower() in ("true", "1", "yes")
 
+MAX_CONCURRENT_VOTES = int(os.getenv("MAX_CONCURRENT_VOTES", "1"))
+

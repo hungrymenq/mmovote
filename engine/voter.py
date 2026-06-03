@@ -81,6 +81,15 @@ class VoteEngine:
             "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
         )
+        
+        # Memory and process optimizations to prevent OOM crashes inside Docker
+        chrome_options.add_argument("--js-flags=--max-old-space-size=256")
+        chrome_options.add_argument("--disable-default-apps")
+        chrome_options.add_argument("--disable-background-networking")
+        chrome_options.add_argument("--disable-sync")
+        chrome_options.add_argument("--disable-renderer-backgrounding")
+        chrome_options.add_argument("--disable-background-timer-throttling")
+        chrome_options.add_argument("--mute-audio")
 
         # Stealth: hide automation from Cloudflare
         chrome_options.add_argument("--disable-blink-features=AutomationControlled")

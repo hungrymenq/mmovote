@@ -289,9 +289,9 @@ async def pre_vote_accounts_proxy_check():
     logger.info(f"⏰ Pre-vote accounts proxy check complete. Replaced {replaced_count} failing proxies.")
 
 
-async def scheduled_vote():
+async def scheduled_vote(is_retry=False):
     """Daily scheduled voting task"""
-    logger.info("⏰ Starting scheduled daily voting...")
+    logger.info("⏰ Starting scheduled daily voting..." if not is_retry else "⏰ Starting hourly retry voting...")
 
     # 1.3 — cross-process guard: refuse to run if a manual vote_now.py
     # invocation (or another bot process) currently holds the lock file.
@@ -306,7 +306,7 @@ async def scheduled_vote():
             "Voting lock %s already held — another process is voting. Skipping scheduled run.",
             _VOTE_LOCK,
         )
-        if bot_app:
+        if not is_retry and bot_app:
             for admin_id in config.ADMIN_IDS:
                 try:
                     await bot_app.send_message(
@@ -324,7 +324,7 @@ async def scheduled_vote():
         from bot import handlers
         if handlers.voting_in_progress or handlers.voting_lock.locked():
             logger.warning("Manual or other voting is already in progress. Skipping scheduled vote to avoid conflicts.")
-            if bot_app:
+            if not is_retry and bot_app:
                 for admin_id in config.ADMIN_IDS:
                     try:
                         await bot_app.send_message(
@@ -339,7 +339,7 @@ async def scheduled_vote():
         await handlers.voting_lock.acquire()
         handlers.voting_in_progress = True
         try:
-            await _scheduled_vote_impl()
+            await _scheduled_vote_impl(is_retry=is_retry)
         finally:
             handlers.voting_in_progress = False
             handlers.voting_lock.release()
@@ -358,7 +358,7 @@ async def scheduled_vote():
             logger.warning(f"Failed to release vote lock {_VOTE_LOCK}: {oe}")
 
 
-async def _scheduled_vote_impl():
+async def _scheduled_vote_impl(is_retry=False):
     from bot import handlers
     try:
         from db.models import get_active_accounts, add_vote, update_account_after_vote, add_log
@@ -366,7 +366,7 @@ async def _scheduled_vote_impl():
         
         if not accounts:
             logger.info("No active accounts to vote — skipping scheduled task")
-            if bot_app:
+            if not is_retry and bot_app:
                 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
                 keyboard = InlineKeyboardMarkup([
                     [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
@@ -390,9 +390,14 @@ async def _scheduled_vote_impl():
         if bot_app:
             for admin_id in config.ADMIN_IDS:
                 try:
+                    msg_text = (
+                        f"⏰ **Запуск ежедневного голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`"
+                        if not is_retry else
+                        f"🔄 **Повторная попытка авто-голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`"
+                    )
                     await bot_app.send_message(
                         admin_id,
-                        f"⏰ **Запуск ежедневного голосования...**\n\nАккаунтов в очереди: `{len(accounts)}`",
+                        msg_text,
                         parse_mode=ParseMode.MARKDOWN
                     )
                 except Exception as ex:
@@ -401,7 +406,7 @@ async def _scheduled_vote_impl():
         from engine.voter import VoteEngine
         
         results = []
-        sem = asyncio.Semaphore(2)
+        sem = asyncio.Semaphore(config.MAX_CONCURRENT_VOTES)
 
         async def vote_for_account_task(i, account):
             if not handlers.voting_in_progress:
@@ -1087,6 +1092,19 @@ async def start_bot_async():
         name="Daily vote task",
         replace_existing=True,
         misfire_grace_time=7200,  # 2 hours grace time (highly resilient if bot was restarting/updating)
+        coalesce=True,
+        max_instances=1,
+    )
+    
+    # Schedule hourly retry voting from 04:00 MSK to 23:00 MSK
+    scheduler.add_job(
+        scheduled_vote,
+        CronTrigger(hour='4-23', minute='0', timezone=msk_tz),
+        kwargs={"is_retry": True},
+        id="hourly_retry_vote",
+        name="Hourly retry vote task (04:00-23:00 MSK)",
+        replace_existing=True,
+        misfire_grace_time=1800,
         coalesce=True,
         max_instances=1,
     )
