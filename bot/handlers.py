@@ -32,6 +32,7 @@ from db.models import (
     get_unconfirmed_votes, confirm_vote,
     check_trial_abuse, is_value_active_elsewhere, get_user_limit,
     get_user_accounts_count, update_user_subscription, ban_user,
+    get_now,
 )
 from engine.voter import VoteEngine
 from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update_proxy_status, assign_proxy_to_account, import_proxies_from_text
@@ -307,6 +308,43 @@ async def cmd_my_votes(client: Client, message: Message):
         InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
     ]])
     await message.reply(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+
+
+async def user_votes_history_cb(client: Client, callback: CallbackQuery):
+    """Show last 10 votes for user (callback version of /my_votes)."""
+    user_id = callback.from_user.id
+    add_user(user_id, callback.from_user.first_name or "")
+    accounts = [a for a in get_all_accounts() if a.get("owner_tg_id") == user_id]
+    if not accounts:
+        await callback.answer("У вас нет привязанных аккаунтов", show_alert=True)
+        return
+    from db.models import get_db
+    conn = get_db()
+    acc_ids = [a["id"] for a in accounts]
+    placeholders = ",".join("?" for _ in acc_ids)
+    rows = conn.execute(
+        f"SELECT v.*, a.email, a.nickname FROM votes v JOIN accounts a ON v.account_id = a.id WHERE v.account_id IN ({placeholders}) ORDER BY v.voted_at DESC LIMIT 10",
+        acc_ids
+    ).fetchall()
+    text = "📋 История ваших голосов (последние 10):\n\n"
+    if not rows:
+        text += "История голосов пуста."
+    else:
+        for r in rows:
+            voted_time = r["voted_at"][:16].replace("T", " ")
+            if r["confirmed"]:
+                status = "✅ Засчитан"
+            elif r["error"]:
+                status = f"❌ Ошибка ({r['error'][:30]})"
+            else:
+                status = "⏳ Ожидает проверки"
+            text += f"👤 {r['nickname'] or r['email']}\n   📅 {voted_time} — {status}\n\n"
+    keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")]])
+    try:
+        await callback.message.edit_text(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    except Exception:
+        await callback.message.reply(text[:4000], reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
+    await callback.answer()
 
 
 async def cmd_proof(client: Client, message: Message):
@@ -723,7 +761,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
             "user_del_acc": prompt_user_delete_account,
             "user_accounts_menu": user_accounts_menu,
             "user_subscription": user_subscription,
-            "user_votes_history": user_votes_history_callback,
+            "user_votes_history": user_votes_history_cb,
         }
         handler = handlers.get(data)
         if data.startswith("user_sub_slots_"):
