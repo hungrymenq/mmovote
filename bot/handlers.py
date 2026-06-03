@@ -2115,7 +2115,8 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("▶ Запустить" if not voting_in_progress else "⏹ Остановить",
                               callback_data="start_voting" if not voting_in_progress else "stop_voting")],
-        [InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
+        [InlineKeyboardButton("👥 Пользователи", callback_data="admin_users"),
+         InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
          InlineKeyboardButton("🔌 Прокси", callback_data="admin_proxies")],
         [InlineKeyboardButton("📊 Отчет", callback_data="weekly_report"),
          InlineKeyboardButton("📝 Логи", callback_data="show_logs")],
