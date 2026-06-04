@@ -361,7 +361,7 @@ async def scheduled_vote(is_retry=False):
 async def _scheduled_vote_impl(is_retry=False):
     from bot import handlers
     try:
-        from db.models import get_active_accounts, add_vote, update_account_after_vote, add_log
+        from db.models import get_active_accounts, save_vote_result, add_log
         accounts = get_active_accounts()
         
         if not accounts:
@@ -427,7 +427,7 @@ async def _scheduled_vote_impl(is_retry=False):
                         logger.warning(f"Failed to notify admin {admin_id}: {ex}")
 
             # Run vote for single account in a separate thread, controlled by semaphore
-            engine = VoteEngine()
+            engine = VoteEngine(server_id=account.get("server_id", ""))
             async with sem:
                 result = await asyncio.to_thread(
                     engine.run_account,
@@ -435,6 +435,7 @@ async def _scheduled_vote_impl(is_retry=False):
                     password=account["password"],
                     nickname=account.get("nickname", ""),
                     proxy=account.get("proxy", ""),
+                    server_id=account.get("server_id", ""),
                     take_screenshot=True,
                     is_cancelled=lambda: not handlers.voting_in_progress
                 )
@@ -448,22 +449,16 @@ async def _scheduled_vote_impl(is_retry=False):
                         pass
 
             if result["success"]:
-                vote_id = add_vote(
-                    account_id=account["id"],
-                    server_id=config.SERVER_ID,
-                    nickname=account.get("nickname", ""),
-                    screenshot_path=result.get("screenshot", ""),
-                )
-                update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
-                result["vote_id"] = vote_id
-                result["account_email"] = account["email"]
+                save_vote_result(account, result, server_id=account.get("server_id", ""))
+                already_voted = bool(result.get("already_voted"))
                 
                 # Update admin messages to Success
                 if bot_app:
                     for admin_id in config.ADMIN_IDS:
                         try:
+                            title = "ℹ️ Уже голосовал" if already_voted else "✅ Успех"
                             caption = (
-                                f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
+                                f"**Голосование {i+1}/{len(accounts)} — {title}!**\n\n"
                                 f"👤 Аккаунт: `{account['email']}`\n"
                                 f"🎮 Ник: `{account.get('nickname', '')}`\n"
                                 f"🌐 IP: `{result.get('proxy', 'Без прокси')}`"
@@ -487,11 +482,13 @@ async def _scheduled_vote_impl(is_retry=False):
                 # Notify owner
                 if account.get("owner_tg_id") and bot_app:
                     try:
+                        owner_title = "ℹ️ **Аккаунт уже голосовал сегодня**" if already_voted else "✅ **Голос отправлен!**"
+                        owner_status = "Повторно засчитывать голос не нужно." if already_voted else "Подтверждение через ~1 час."
                         caption = (
-                            f"✅ **Голос отправлен!**\n\n"
+                            f"{owner_title}\n\n"
                             f"Аккаунт: `{account['email']}`\n"
                             f"Ник: `{account.get('nickname', '')}`\n"
-                            f"Подтверждение через ~1 час.\n"
+                            f"{owner_status}\n"
                             f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса"
                         )
                         if result.get("screenshot") and os.path.exists(result["screenshot"]):
@@ -510,13 +507,7 @@ async def _scheduled_vote_impl(is_retry=False):
                     except Exception as ex:
                         logger.warning(f"Failed to notify owner: {ex}")
             else:
-                add_vote(
-                    account_id=account["id"],
-                    server_id=config.SERVER_ID,
-                    nickname=account.get("nickname", ""),
-                    error=result.get("error", ""),
-                )
-                update_account_after_vote(account["id"], success=False, error=result.get("error", ""))
+                save_vote_result(account, result, server_id=account.get("server_id", ""))
                 
                 # Update admin messages to Failure
                 if bot_app:

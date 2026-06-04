@@ -28,11 +28,11 @@ from db.models import (
     delete_failed_proxies, delete_all_proxies,
     get_recent_logs,
     set_setting, get_setting, add_log,
-    get_account, update_account_after_vote, add_vote,
+    get_account,
     get_unconfirmed_votes, confirm_vote,
     check_trial_abuse, is_value_active_elsewhere, get_user_limit,
     get_user_accounts_count, update_user_subscription, ban_user,
-    get_now,
+    get_now, save_vote_result,
 )
 from engine.voter import VoteEngine
 from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update_proxy_status, assign_proxy_to_account, import_proxies_from_text
@@ -127,6 +127,100 @@ async def notify_admin(client: Client, text: str):
             logger.error(f"Failed to notify admin {admin_id}: {e}")
 
 
+def build_start_text(is_admin: bool, trial_days: int = 7, account_limit: int = 3) -> str:
+    if is_admin:
+        return (
+            "🤖 **MMOVote Bot** — панель управления\n\n"
+            "🛡 Роль: `Администратор`\n\n"
+            "Управляйте пользователями, аккаунтами, прокси, расписанием и проверкой голосов через кнопки ниже."
+        )
+
+    return (
+        "🤖 **MMOVote Bot**\n\n"
+        "Бот помогает ежедневно голосовать на **all.mmotop.ru** и отслеживать результат по каждому аккаунту.\n\n"
+        f"🎁 Пробный период: **{trial_days} дней**. Лимит аккаунтов: **{account_limit}**.\n\n"
+        "**Что доступно в личном кабинете:**\n"
+        "• добавление и редактирование аккаунтов MMOTOP;\n"
+        "• личные прокси и общая проверка прокси;\n"
+        "• ручной запуск и ежедневное автоголосование;\n"
+        "• история, статусы, скриншоты и проверка подтверждения;\n"
+        "• подписка и увеличение количества слотов.\n\n"
+        "Откройте **Личный кабинет**, чтобы настроить аккаунты и проверить текущий статус."
+    )
+
+
+def build_admin_contact_url() -> str:
+    if config.ADMIN_CONTACT_URL:
+        return config.ADMIN_CONTACT_URL
+    if config.ADMIN_IDS:
+        return f"tg://user?id={config.ADMIN_IDS[0]}"
+    return "https://t.me/"
+
+
+def build_admin_contact_keyboard(back_callback: str = "user_subscription") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("Связаться с админом", url=build_admin_contact_url())],
+        [InlineKeyboardButton("← Назад", callback_data=back_callback)],
+    ])
+
+
+def build_payment_contact_text(details_text: str) -> str:
+    return (
+        "📥 **Активация подписки**\n\n"
+        f"Вы выбрали: **{details_text}**\n\n"
+        "Свяжитесь с администратором по кнопке ниже, договоритесь об оплате и передайте игровые данные напрямую.\n\n"
+        "После оплаты администратор сам активирует подписку в панели управления. Отправлять подтверждение в бота не нужно."
+    )
+
+
+_ADMIN_PENDING_KEYS = (
+    "waiting_admin_search_user",
+    "waiting_admin_add_account",
+    "waiting_admin_setlimit_user",
+    "edit_vote_time_pending",
+    "delete_account_pending",
+    "edit_account_pending",
+    "assign_proxy_pending",
+)
+
+
+def _pending_key(name: str, user_id: int) -> str:
+    return f"{name}_{user_id}"
+
+
+def set_pending_state(name: str, user_id: int, value: str) -> None:
+    set_setting(_pending_key(name, user_id), value)
+    set_setting(name, "")
+
+
+def get_pending_state(name: str, user_id: int) -> str:
+    return get_setting(_pending_key(name, user_id), "") or get_setting(name, "")
+
+
+def clear_pending_state(name: str, user_id: int) -> None:
+    set_setting(_pending_key(name, user_id), "")
+    set_setting(name, "")
+
+
+def clear_user_navigation_state(user_id: int) -> None:
+    for key in _ADMIN_PENDING_KEYS:
+        set_setting(_pending_key(key, user_id), "")
+    set_setting(f"edit_user_{user_id}", "")
+    set_setting(f"alert_{user_id}", "")
+    set_setting(f"waiting_receipt_{user_id}", "")
+
+
+def build_payment_details_from_plan(plan: str) -> str:
+    if plan.startswith("slots_"):
+        try:
+            slots = int(plan.split("_")[1])
+        except Exception:
+            slots = 1
+        price = 300 + (slots - 1) * 50
+        return f"Подписка на {slots} слотов за {price} голды"
+    return f"Тариф {plan.upper()}"
+
+
 # ─── COMMANDS ───
 
 async def cmd_start(client: Client, message: Message, edit: bool = False):
@@ -151,30 +245,12 @@ async def cmd_start(client: Client, message: Message, edit: bool = False):
             [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")],
             [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
         ])
-        text = (
-            "🤖 **MMOVote Bot** — Панель Управления\n\n"
-            "🛡️ Роль: `Администратор`\n\n"
-            "Используйте кнопки ниже для управления системой и личными аккаунтами."
-        )
+        text = build_start_text(is_admin=True)
     else:
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")],
         ])
-        text = (
-            "🤖 **MMOVote Bot**\n\n"
-            "👋 Добро пожаловать! Этот бот автоматизирует ежедневное голосование на **all.mmotop.ru**.\n\n"
-            "🎁 Вам начислен бесплатный пробный период **7 дней** (лимит: 3 аккаунта).\n\n"
-        )
-            
-        text += (
-            "💬 **Хотите получать халявные голоса каждый день на автомате?**\n"
-            "1. Зарегистрируйте новый чистый аккаунт на [MMOTOP](https://all.mmotop.ru).\n"
-            "   *(Для безопасности делайте случайный пароль, чтобы не светить свой основной)*\n"
-            "2. Перейдите в **Личный кабинет** бота и добавьте этот аккаунт в формате:\n"
-            "   `почта:пароль:ЛОГИН_ИЗ_ИГРЫ`.\n"
-            "3. Бот сам будет заходить и голосовать за вашего персонажа каждый день!\n\n"
-            "⚙️ Перейдите в личный кабинет для настройки:"
-        )
+        text = build_start_text(is_admin=False)
 
     if edit:
         try:
@@ -208,7 +284,9 @@ async def cmd_admin(client: Client, message: Message):
         f"⚡ **Панель Администратора MMOVote**\n\n"
         f"📈 **Статистика системы:**\n"
         f"├ 👥 Всего аккаунтов: `{stats['total']}` (Активно: `{stats['active']}`)\n"
-        f"├ 🗳 Проголосовало сегодня: `{stats['votes_today']}`\n"
+        f"├ 🗳 Успешных голосов сегодня: `{stats['votes_today']}`\n"
+        f"├ 🔁 Попыток сегодня: `{stats.get('attempts_today', stats['votes_today'])}`\n"
+        f"├ ℹ️ Уже голосовал: `{stats.get('already_voted', 0)}`\n"
         f"├ ✔️ Подтверждено голосов: `{stats['confirmed']}`\n"
         f"└ ❌ Ошибок сегодня: `{stats['errors']}`\n\n"
         f"⚙️ **Режим работы:**\n"
@@ -593,7 +671,7 @@ async def handle_admin_user_detail_callback(client: Client, callback: CallbackQu
 
 async def handle_admin_user_search_callback(client: Client, callback: CallbackQuery):
     user_id = callback.from_user.id
-    set_setting("waiting_admin_search_user", "1")
+    set_pending_state("waiting_admin_search_user", user_id, "1")
     
     text = (
         "🔍 **Поиск пользователя**\n\n"
@@ -619,7 +697,7 @@ async def handle_admin_user_ban_callback(client: Client, callback: CallbackQuery
 
 async def handle_admin_user_addacc_callback(client: Client, callback: CallbackQuery):
     target_tg_id = int(callback.data.split("_")[-1])
-    set_setting("waiting_admin_add_account", str(target_tg_id))
+    set_pending_state("waiting_admin_add_account", callback.from_user.id, str(target_tg_id))
     
     text = (
         f"➕ **Добавление аккаунта пользователю `{target_tg_id}`**\n\n"
@@ -696,7 +774,7 @@ async def handle_admin_user_extend_callback(client: Client, callback: CallbackQu
         
 async def handle_admin_user_setlimit_callback(client: Client, callback: CallbackQuery):
     target_tg_id = int(callback.data.split("_")[3])
-    set_setting("waiting_admin_setlimit_user", str(target_tg_id))
+    set_pending_state("waiting_admin_setlimit_user", callback.from_user.id, str(target_tg_id))
 
     await callback.message.reply(
         f"⚙️ **Установка лимита слотов для пользователя {target_tg_id}**\n\n"
@@ -808,16 +886,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
     user_id = callback.from_user.id
 
     # Clear pending text input states upon navigation
-    set_setting("delete_account_pending", "")
-    set_setting("edit_account_pending", "")
-    set_setting("assign_proxy_pending", "")
-    set_setting("edit_vote_time_pending", "")
-    set_setting(f"edit_user_{user_id}", "")
-    set_setting(f"alert_{user_id}", "")
-    set_setting(f"waiting_receipt_{user_id}", "")
-    set_setting("waiting_admin_search_user", "")
-    set_setting("waiting_admin_add_account", "")
-    set_setting("waiting_admin_setlimit_user", "")  # FIX: state-leak (was missing)
+    clear_user_navigation_state(user_id)
 
     if data.startswith("shoot_acc_"):
         try:
@@ -1261,7 +1330,7 @@ async def user_subscription(client: Client, callback: CallbackQuery):
 
 
 async def prompt_submit_receipt(client: Client, callback: CallbackQuery):
-    """Enters state to wait for payment receipt upload"""
+    """Show admin contact flow for subscription activation."""
     data = callback.data
     # data is submit_receipt_slots_{slots} or submit_receipt_{plan}
     if "slots_" in data:
@@ -1269,99 +1338,25 @@ async def prompt_submit_receipt(client: Client, callback: CallbackQuery):
             slots = int(data.split("_")[3])
         except Exception:
             slots = 1
-        plan_code = f"slots_{slots}"
-        price = 300 + (slots - 1) * 50
-        details_text = f"Подписка на {slots} слотов за {price} голды"
+        details_text = build_payment_details_from_plan(f"slots_{slots}")
     else:
-        plan_code = data.replace("submit_receipt_", "")
-        details_text = f"Тариф {plan_code.upper()}"
+        details_text = build_payment_details_from_plan(data.replace("submit_receipt_", ""))
         
     user_id = callback.from_user.id
-    set_setting(f"waiting_receipt_{user_id}", plan_code)
-    
-    text = (
-        f"📥 **Отправка подтверждения оплаты**\n\n"
-        f"Вы выбрали: **{details_text}**\n\n"
-        f"**Инструкция по оплате:**\n"
-        f"Отправьте игровую валюту на почту администратора в игре или свяжитесь с ним напрямую.\n\n"
-        f"После отправки пришлите сюда подтверждение: **скриншот**, **текст** или **документ**.\n"
-        f"Администратор сразу получит уведомление и активирует вам подписку."
-    )
-    
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("← Назад", callback_data="user_subscription")]
-    ])
+    set_setting(f"waiting_receipt_{user_id}", "")
+    text = build_payment_contact_text(details_text)
+    keyboard = build_admin_contact_keyboard(back_callback="user_subscription")
     
     await callback.message.edit_text(text, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
 
 
 async def process_receipt_upload(client: Client, message: Message, user_id: int, plan: str, text_content=None, photo_file_id=None, document_file_id=None):
-    """Processes uploaded receipt message and forwards it to administrators"""
+    """Legacy fallback: payment confirmation is handled through direct admin contact."""
     set_setting(f"waiting_receipt_{user_id}", "")
-    
-    user = get_user(user_id)
-    user_name = user.get("nickname") if user else f"User_{user_id}"
-    
-    if plan.startswith("slots_"):
-        try:
-            slots = int(plan.split("_")[1])
-        except Exception:
-            slots = 1
-        price = 300 + (slots - 1) * 50
-        plan_display = f"Подписка на {slots} слотов ({price} голды)"
-        callback_approve = f"adm_app_slots_{slots}_{user_id}"
-    else:
-        plan_display = plan.upper()
-        callback_approve = f"adm_app_{plan}_{user_id}"
-        
-    text_info = (
-        f"💰 **Поступил чек на проверку подписки!**\n\n"
-        f"👤 От кого: `{user_name}` (ID: `{user_id}`)\n"
-        f"💳 Желаемый тариф: **{plan_display}**\n"
-    )
-    if text_content:
-        text_info += f"📝 Комментарий: `{text_content}`\n"
-        
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Одобрить", callback_data=callback_approve)],
-        [InlineKeyboardButton("❌ Отклонить", callback_data=f"adm_dec_{user_id}")]
-    ])
-    
-    for admin_id in config.ADMIN_IDS:
-        try:
-            if photo_file_id:
-                await client.send_photo(
-                    chat_id=admin_id,
-                    photo=photo_file_id,
-                    caption=text_info,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            elif document_file_id:
-                await client.send_document(
-                    chat_id=admin_id,
-                    document=document_file_id,
-                    caption=text_info,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            else:
-                await client.send_message(
-                    chat_id=admin_id,
-                    text=text_info,
-                    reply_markup=keyboard,
-                    parse_mode=ParseMode.MARKDOWN
-                )
-        except Exception as e:
-            logger.error(f"Failed to send receipt to admin {admin_id}: {e}")
-            
     await message.reply(
-        "✅ **Подтверждение оплаты успешно отправлено администратору на проверку!**\n"
-        "Ваш запрос будет обработан в ближайшее время.",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("← В личный кабинет", callback_data="user_cabinet")
-        ]]),
+        build_payment_contact_text(build_payment_details_from_plan(plan)),
+        reply_markup=build_admin_contact_keyboard(back_callback="user_subscription"),
         parse_mode=ParseMode.MARKDOWN
     )
 
@@ -2104,7 +2099,9 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
         f"⚡ **Панель Администратора MMOVote**\n\n"
         f"📈 **Статистика системы:**\n"
         f"├ 👥 Всего аккаунтов: `{stats['total']}` (Активно: `{stats['active']}`)\n"
-        f"├ 🗳 Проголосовало сегодня: `{stats['votes_today']}`\n"
+        f"├ 🗳 Успешных голосов сегодня: `{stats['votes_today']}`\n"
+        f"├ 🔁 Попыток сегодня: `{stats.get('attempts_today', stats['votes_today'])}`\n"
+        f"├ ℹ️ Уже голосовал: `{stats.get('already_voted', 0)}`\n"
         f"├ ✔️ Подтверждено голосов: `{stats['confirmed']}`\n"
         f"└ ❌ Ошибок сегодня: `{stats['errors']}`\n\n"
         f"⚙️ **Режим работы:**\n"
@@ -2174,7 +2171,7 @@ async def show_time_settings(client: Client, callback: CallbackQuery):
 
 
 async def prompt_edit_vote_time(client: Client, callback: CallbackQuery):
-    set_setting("edit_vote_time_pending", "1")
+    set_pending_state("edit_vote_time_pending", callback.from_user.id, "1")
     
     text = (
         f"✏️ **Изменение времени автоголосования**\n\n"
@@ -2505,7 +2502,7 @@ async def prompt_delete_account(client: Client, callback: CallbackQuery):
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer()
-    set_setting("delete_account_pending", "1")
+    set_pending_state("delete_account_pending", callback.from_user.id, "1")
 
 
 async def handle_delete_account_by_number(client: Client, message: Message, num: int):
@@ -2555,7 +2552,7 @@ async def prompt_edit_account(client: Client, callback: CallbackQuery):
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer()
-    set_setting("edit_account_pending", "1")
+    set_pending_state("edit_account_pending", callback.from_user.id, "1")
 
 
 async def handle_edit_account_by_number(client: Client, message: Message, parts: list):
@@ -2687,7 +2684,7 @@ async def prompt_assign_proxy(client: Client, callback: CallbackQuery):
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer()
-    set_setting("assign_proxy_pending", "1")
+    set_pending_state("assign_proxy_pending", callback.from_user.id, "1")
 
 
 # ─── VOTING CONTROL ───
@@ -2768,7 +2765,7 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
         )
 
         # Run vote with screenshot
-        engine = VoteEngine()
+        engine = VoteEngine(server_id=account.get("server_id", ""))
         async with sem:
             result = await asyncio.to_thread(
                 engine.run_account,
@@ -2776,6 +2773,7 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
                 password=account["password"],
                 nickname=account.get("nickname", ""),
                 proxy=account.get("proxy", ""),
+                server_id=account.get("server_id", ""),
                 take_screenshot=True,
                 is_cancelled=lambda: not voting_in_progress
             )
@@ -2787,19 +2785,15 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
             pass
 
         if result["success"]:
-            vote_id = add_vote(
-                account_id=account["id"],
-                server_id=config.SERVER_ID,
-                nickname=account.get("nickname", ""),
-                screenshot_path=result.get("screenshot", ""),
-            )
-            update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
+            save_vote_result(account, result, server_id=account.get("server_id", ""))
+            already_voted = bool(result.get("already_voted"))
 
             # Notify the initiator (admin) chat if different from owner's chat
             if chat_id != account.get("owner_tg_id"):
                 try:
+                    title = "ℹ️ Уже голосовал" if already_voted else "✅ Успех"
                     caption = (
-                        f"✅ **Голосование {i+1}/{len(accounts)} — Успех!**\n\n"
+                        f"**Голосование {i+1}/{len(accounts)} — {title}!**\n\n"
                         f"👤 Аккаунт: `{account['email']}`\n"
                         f"🎮 Ник: `{account.get('nickname', '')}`\n"
                         f"🌐 IP: `{result.get('proxy', 'Без прокси')}`"
@@ -2823,11 +2817,13 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
             # Notify the account owner (if linked)
             if account.get("owner_tg_id"):
                 try:
+                    owner_title = "ℹ️ **Аккаунт уже голосовал сегодня**" if already_voted else "✅ **Голос отправлен!**"
+                    owner_status = "Повторно засчитывать голос не нужно." if already_voted else "Подтверждение через ~1 час."
                     caption = (
-                        f"✅ **Голос отправлен!**\n\n"
+                        f"{owner_title}\n\n"
                         f"Аккаунт: `{account['email']}`\n"
                         f"Ник: `{account.get('nickname', '')}`\n"
-                        f"Подтверждение через ~1 час.\n"
+                        f"{owner_status}\n"
                         f"Проверить: 👤 Личный кабинет → 🔄 Проверить голоса"
                     )
                     if result.get("screenshot") and os.path.exists(result["screenshot"]):
@@ -2846,8 +2842,7 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list):
                 except:
                     pass
         else:
-            update_account_after_vote(account["id"], success=False,
-                                      error=result.get("error", ""))
+            save_vote_result(account, result, server_id=account.get("server_id", ""))
 
             # Notify the initiator (admin) chat if different from owner's chat
             if chat_id != account.get("owner_tg_id"):
@@ -2986,7 +2981,12 @@ async def show_weekly_report(client: Client, callback: CallbackQuery):
     text = "📊 **Отчет за неделю**\n\n"
     if report:
         for day in report:
-            text += f"`{day['day']}` — `{day['votes']}` голосов\n"
+            text += (
+                f"`{day['day']}` — голосов: `{day['votes']}`, "
+                f"попыток: `{day.get('attempts', day['votes'])}`, "
+                f"уже голосовал: `{day.get('already_voted', 0)}`, "
+                f"ошибок: `{day.get('errors', 0)}`\n"
+            )
     else:
         text += "Нет данных."
     keyboard = InlineKeyboardMarkup([[
@@ -3432,8 +3432,8 @@ async def handle_text_message(client: Client, message: Message):
 
     # Check if admin is searching for a user
     if await is_admin_user(user_id):
-        if get_setting("waiting_admin_search_user", "") == "1":
-            set_setting("waiting_admin_search_user", "")
+        if get_pending_state("waiting_admin_search_user", user_id) == "1":
+            clear_pending_state("waiting_admin_search_user", user_id)
             try:
                 target_id = int(text.strip())
                 await show_admin_user_detail(client, message, target_id)
@@ -3448,9 +3448,9 @@ async def handle_text_message(client: Client, message: Message):
             return
 
         # Check if admin is setting slot limit for a user
-        target_tg_id_str = get_setting("waiting_admin_setlimit_user", "")
+        target_tg_id_str = get_pending_state("waiting_admin_setlimit_user", user_id)
         if target_tg_id_str:
-            set_setting("waiting_admin_setlimit_user", "")
+            clear_pending_state("waiting_admin_setlimit_user", user_id)
             try:
                 target_tg_id = int(target_tg_id_str)
                 limit = int(text.strip())
@@ -3475,9 +3475,9 @@ async def handle_text_message(client: Client, message: Message):
             return
 
         # Check if admin is manually adding accounts for a user
-        target_tg_id_str = get_setting("waiting_admin_add_account", "")
+        target_tg_id_str = get_pending_state("waiting_admin_add_account", user_id)
         if target_tg_id_str:
-            set_setting("waiting_admin_add_account", "")
+            clear_pending_state("waiting_admin_add_account", user_id)
             try:
                 target_tg_id = int(target_tg_id_str)
                 added = 0
@@ -3519,9 +3519,9 @@ async def handle_text_message(client: Client, message: Message):
 
     # Check if admin is editing vote time
     if await is_admin_user(user_id):
-        time_pending = get_setting("edit_vote_time_pending", "")
+        time_pending = get_pending_state("edit_vote_time_pending", user_id)
         if time_pending == "1":
-            set_setting("edit_vote_time_pending", "")
+            clear_pending_state("edit_vote_time_pending", user_id)
             
             import re
             keyboard = InlineKeyboardMarkup([
@@ -3652,9 +3652,9 @@ async def handle_text_message(client: Client, message: Message):
 
     # Check if admin is deleting an account
     if await is_admin_user(user_id):
-        delete_pending = get_setting("delete_account_pending", "")
+        delete_pending = get_pending_state("delete_account_pending", user_id)
         if delete_pending == "1":
-            set_setting("delete_account_pending", "")
+            clear_pending_state("delete_account_pending", user_id)
             try:
                 num = int(text.strip())
                 await handle_delete_account_by_number(client, message, num)
@@ -3669,17 +3669,17 @@ async def handle_text_message(client: Client, message: Message):
             return
 
         # Check if admin is editing an account
-        edit_pending = get_setting("edit_account_pending", "")
+        edit_pending = get_pending_state("edit_account_pending", user_id)
         if edit_pending == "1" and ":" in text:
-            set_setting("edit_account_pending", "")
+            clear_pending_state("edit_account_pending", user_id)
             parts = text.strip().split(":", 2)  # max 3 parts: num:pass:nick
             await handle_edit_account_by_number(client, message, parts)
             return
 
         # Check if admin is assigning proxy
-        assign_pending = get_setting("assign_proxy_pending", "")
+        assign_pending = get_pending_state("assign_proxy_pending", user_id)
         if assign_pending == "1" and ":" in text:
-            set_setting("assign_proxy_pending", "")
+            clear_pending_state("assign_proxy_pending", user_id)
             keyboard = InlineKeyboardMarkup([
                 [InlineKeyboardButton("📋 К списку аккаунтов", callback_data="admin_accounts")],
                 [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]

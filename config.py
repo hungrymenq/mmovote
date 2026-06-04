@@ -9,6 +9,7 @@ load_dotenv(_env_path)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ADMIN_IDS = [int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
+ADMIN_CONTACT_URL = os.getenv("ADMIN_CONTACT_URL", "").strip()
 API_ID_ENV = os.getenv("API_ID")
 API_ID = int(API_ID_ENV.strip()) if API_ID_ENV and API_ID_ENV.strip() else None
 API_HASH = os.getenv("API_HASH", "").strip() or None
@@ -32,4 +33,3 @@ PROFILES_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chromiu
 USE_PERSISTENT_PROFILES = os.getenv("USE_PERSISTENT_PROFILES", "True").lower() in ("true", "1", "yes")
 
 MAX_CONCURRENT_VOTES = int(os.getenv("MAX_CONCURRENT_VOTES", "1"))
-

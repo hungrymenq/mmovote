@@ -22,7 +22,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
 
 import config
-from db.models import add_vote, update_account_after_vote, add_log
+from db.models import add_log
 
 
 logger = logging.getLogger("mmovote.engine")
@@ -33,12 +33,30 @@ SCREENSHOTS_DIR = "screenshots"
 class VoteEngine:
     """Manages the voting process for one account at a time"""
 
-    def __init__(self):
+    def __init__(self, server_id: str = ""):
         self.driver: Optional[Driver] = None
-        self.server_url = f"{config.MMOTOP_URL}/servers/{config.SERVER_ID}/votes/new"
+        self.server_id = str(server_id or config.SERVER_ID)
+        self.server_url = f"{config.MMOTOP_URL}/servers/{self.server_id}/votes/new"
         self.login_url = f"{config.MMOTOP_URL}/users/sign_in"
         self.last_login_error = ""
         self._ext_dir = None
+
+    def set_server_id(self, server_id: str = ""):
+        self.server_id = str(server_id or config.SERVER_ID)
+        self.server_url = f"{config.MMOTOP_URL}/servers/{self.server_id}/votes/new"
+
+    def _should_mark_proxy_failed(self, error: str) -> bool:
+        lower = (error or "").lower()
+        account_or_form_errors = (
+            "account_not_activated",
+            "qaptcha",
+            "turnstile",
+            "could not fill nickname",
+            "could not click vote button",
+            "уже голосовал",
+            "не удалось подтвердить голос",
+        )
+        return not any(marker in lower for marker in account_or_form_errors)
 
     def _create_driver(self, proxy: str = "", email: str = ""):
         """Create a stealth browser instance using standard webdriver.Chrome (no SeleniumBase — Termux ARM64 incompatible)"""
@@ -930,7 +948,8 @@ class VoteEngine:
     def run_account(self, email: str, password: str, nickname: str,
                     proxy: str = "", take_screenshot: bool = False,
                     force_proxy_check: bool = True,
-                    is_cancelled = None) -> dict:
+                    is_cancelled = None,
+                    server_id: str = "") -> dict:
         """
         Complete voting cycle for one account.
         - Checks proxy first (if provided or assigned)
@@ -938,6 +957,8 @@ class VoteEngine:
         - Logs in, votes, logs out
         """
         max_attempts = 3 if config.USE_PROXY else 1
+        if server_id:
+            self.set_server_id(server_id)
         current_proxy = proxy
         tried_proxies = set()
         
@@ -1029,8 +1050,8 @@ class VoteEngine:
                         logger.error(f"Credentials/Account error, aborting retries: {login_err}")
                         return result
 
-                    # Otherwise mark proxy as failed in database
-                    if resolved_proxy:
+                    # Otherwise mark proxy as failed in database only for proxy/network-like failures.
+                    if resolved_proxy and self._should_mark_proxy_failed(login_err):
                         try:
                             from db.models import get_db, update_proxy_status
                             conn = get_db()
@@ -1059,8 +1080,8 @@ class VoteEngine:
                         self.logout()
                     self.close()
 
-                    # Mark proxy as failed in database after vote fail (including unactivated accounts to protect other runs)
-                    if resolved_proxy:
+                    # Mark proxy as failed only for proxy/network-like failures.
+                    if resolved_proxy and self._should_mark_proxy_failed(vote_err):
                         try:
                             from db.models import get_db, update_proxy_status
                             conn = get_db()
@@ -1120,7 +1141,7 @@ class VoteEngine:
         Run voting for all active accounts sequentially.
         Each account gets its own proxy (auto-assigned) and browser session.
         """
-        from db.models import get_active_accounts, get_working_proxy, get_db
+        from db.models import get_active_accounts, save_vote_result
 
         accounts = get_active_accounts()
         if not accounts:
@@ -1155,29 +1176,11 @@ class VoteEngine:
                 password=account["password"],
                 nickname=account.get("nickname", ""),
                 proxy=account.get("proxy", ""),
+                server_id=account.get("server_id", ""),
                 is_cancelled=is_cancelled,
             )
 
-            # Save to DB
-            if result["success"]:
-                vote_id = add_vote(
-                    account_id=account["id"],
-                    server_id=config.SERVER_ID,
-                    nickname=account.get("nickname", ""),
-                    screenshot_path=result.get("screenshot", ""),
-                )
-                update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
-                result["vote_id"] = vote_id
-                result["account_email"] = account["email"]
-            else:
-                add_vote(
-                    account_id=account["id"],
-                    server_id=config.SERVER_ID,
-                    nickname=account.get("nickname", ""),
-                    error=result.get("error", ""),
-                )
-                update_account_after_vote(account["id"], success=False,
-                                          error=result.get("error", ""))
+            save_vote_result(account, result, server_id=account.get("server_id", ""))
 
             results.append({
                 "email": account["email"],

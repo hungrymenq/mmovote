@@ -488,19 +488,17 @@ def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True
 
     resolved_proxy = requested_proxy.strip() if requested_proxy else ""
     tried_proxies = set()
-    if resolved_proxy:
-        tried_proxies.add(resolved_proxy)
 
     for attempt in range(4):
-        if not resolved_proxy or resolved_proxy in tried_proxies:
+        if not resolved_proxy:
             resolved_proxy = get_working_proxy_for_vote()
             if not resolved_proxy:
                 logger.error("No proxies available in pool")
                 return None
-            if resolved_proxy in tried_proxies:
-                logger.warning("All proxies in pool exhausted during verification")
-                break
-            tried_proxies.add(resolved_proxy)
+        if resolved_proxy in tried_proxies:
+            logger.warning("All proxies in pool exhausted during verification")
+            return None
+        tried_proxies.add(resolved_proxy)
 
         logger.info(f"Verifying proxy (attempt {attempt + 1}): {resolved_proxy[:40]}...")
         
@@ -533,4 +531,4 @@ def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True
                 pass
             return resolved_proxy
 
-    return resolved_proxy
+    return None

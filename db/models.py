@@ -116,6 +116,7 @@ def init_db():
             confirmed INTEGER DEFAULT 0,
             confirmed_at TIMESTAMP,
             screenshot_path TEXT,
+            already_voted INTEGER DEFAULT 0,
             error TEXT,
             FOREIGN KEY (account_id) REFERENCES accounts(id)
         );
@@ -157,6 +158,14 @@ def init_db():
             value TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER,
+            action TEXT NOT NULL,
+            details TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
         CREATE INDEX IF NOT EXISTS idx_accounts_owner ON accounts(owner_tg_id);
         CREATE INDEX IF NOT EXISTS idx_accounts_status ON accounts(status);
         CREATE INDEX IF NOT EXISTS idx_accounts_last_vote ON accounts(last_vote);
@@ -170,14 +179,6 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_proxies_status_score ON proxies(status, score DESC);
         CREATE INDEX IF NOT EXISTS idx_audit_logs_user_created ON audit_logs(user_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_votes_confirmed_voted ON votes(confirmed, voted_at);
-
-        CREATE TABLE IF NOT EXISTS audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER,
-            action TEXT NOT NULL,
-            details TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
 
         CREATE TABLE IF NOT EXISTS trial_abuse_prevention (
             type TEXT NOT NULL,
@@ -253,6 +254,13 @@ def init_db():
             conn.commit()
         except sqlite3.OperationalError:
             pass
+
+    # Migration: separate "already voted today" from real failed attempts.
+    try:
+        conn.execute("ALTER TABLE votes ADD COLUMN already_voted INTEGER DEFAULT 0")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
 
     # Backfill trial_until for existing users (set 7-day trial if NULL)
     try:
@@ -444,15 +452,71 @@ def delete_account(account_id: int):
 # ─── Vote Operations ───
 
 def add_vote(account_id: int, server_id: str, nickname: str,
-             screenshot_path: str = "", error: str = "") -> int:
+             screenshot_path: str = "", error: str = "",
+             already_voted: bool = False) -> int:
     conn = get_db()
     c = conn.execute(
-        "INSERT INTO votes (account_id, server_id, nickname, voted_at, screenshot_path, error) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (account_id, server_id, nickname, get_now().isoformat(), screenshot_path, error)
+        "INSERT INTO votes (account_id, server_id, nickname, voted_at, screenshot_path, already_voted, error) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            account_id,
+            server_id,
+            nickname,
+            get_now().isoformat(),
+            screenshot_path,
+            1 if already_voted else 0,
+            error,
+        )
     )
     conn.commit()
     return c.lastrowid
+
+
+def mark_account_already_voted(account_id: int, proxy: str = ""):
+    """Mark account as processed for today without increasing vote counters."""
+    conn = get_db()
+    now = get_now().isoformat()
+    if proxy:
+        conn.execute(
+            "UPDATE accounts SET last_vote=?, status='active', proxy=? WHERE id=?",
+            (now, proxy, account_id),
+        )
+    else:
+        conn.execute(
+            "UPDATE accounts SET last_vote=?, status='active' WHERE id=?",
+            (now, account_id),
+        )
+    conn.commit()
+
+
+def save_vote_result(account: dict, result: dict,
+                     server_id: str = "", nickname: str = "") -> int:
+    """Persist VoteEngine result consistently for scheduled, manual, and CLI runs."""
+    actual_server_id = str(server_id or account.get("server_id") or config.SERVER_ID)
+    actual_nickname = nickname if nickname != "" else account.get("nickname", "")
+    already_voted = bool(result.get("already_voted"))
+    success = bool(result.get("success"))
+    error = "" if success else result.get("error", "")
+
+    vote_id = add_vote(
+        account_id=account["id"],
+        server_id=actual_server_id,
+        nickname=actual_nickname,
+        screenshot_path=result.get("screenshot", ""),
+        error=error,
+        already_voted=already_voted,
+    )
+
+    if success and already_voted:
+        mark_account_already_voted(account["id"], proxy=result.get("proxy", ""))
+    elif success:
+        update_account_after_vote(account["id"], success=True, proxy=result.get("proxy", ""))
+    else:
+        update_account_after_vote(account["id"], success=False, error=error)
+
+    result["vote_id"] = vote_id
+    result["account_email"] = account.get("email", "")
+    return vote_id
 
 
 def confirm_vote(vote_id: int):
@@ -472,43 +536,71 @@ def get_unconfirmed_votes() -> list[dict]:
     rows = conn.execute("""
         SELECT v.*, a.email, a.password, a.proxy 
         FROM votes v JOIN accounts a ON v.account_id = a.id
-        WHERE v.confirmed = 0 AND v.voted_at < ?
+        WHERE v.confirmed = 0
+        AND IFNULL(v.already_voted, 0) = 0
+        AND (v.error IS NULL OR v.error = '')
+        AND v.voted_at < ?
         ORDER BY v.voted_at
     """, (cutoff,)).fetchall()
-    return [dict(r) for r in rows]
+    result = []
+    for r in rows:
+        vote = dict(r)
+        vote["password"] = decrypt_password(vote["password"])
+        result.append(vote)
+    return result
 
 
 def get_today_stats() -> dict:
     conn = get_db()
     today = get_now().strftime("%Y-%m-%d")
     
-    total = conn.execute("SELECT COUNT(*) as c FROM accounts").fetchone()["c"]
-    active = conn.execute("SELECT COUNT(*) as c FROM accounts WHERE status='active'").fetchone()["c"]
-    votes_today = conn.execute(
+    total = conn.execute(
+        "SELECT COUNT(*) as c FROM accounts WHERE status != 'deleted' AND deleted_at IS NULL"
+    ).fetchone()["c"]
+    active = conn.execute(
+        "SELECT COUNT(*) as c FROM accounts WHERE status='active' AND deleted_at IS NULL"
+    ).fetchone()["c"]
+    attempts_today = conn.execute(
         "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=?", (today,)
+    ).fetchone()["c"]
+    votes_today = conn.execute(
+        "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=? "
+        "AND IFNULL(already_voted, 0)=0 AND (error IS NULL OR error='')",
+        (today,)
     ).fetchone()["c"]
     confirmed = conn.execute(
         "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=? AND confirmed=1", (today,)
     ).fetchone()["c"]
     errors = conn.execute(
-        "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=? AND error IS NOT NULL AND error != ''", 
+        "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=? "
+        "AND IFNULL(already_voted, 0)=0 AND error IS NOT NULL AND error != ''",
         (today,)
+    ).fetchone()["c"]
+    already_voted = conn.execute(
+        "SELECT COUNT(*) as c FROM votes WHERE date(voted_at)=? AND IFNULL(already_voted, 0)=1",
+        (today,),
     ).fetchone()["c"]
     
     return {
         "total": total,
         "active": active,
+        "attempts_today": attempts_today,
         "votes_today": votes_today,
         "confirmed": confirmed,
         "errors": errors,
+        "already_voted": already_voted,
     }
 
 
 def get_weekly_report() -> list[dict]:
     conn = get_db()
     rows = conn.execute("""
-        SELECT date(voted_at) as day, COUNT(*) as votes, 
-               SUM(CASE WHEN confirmed=1 THEN 1 ELSE 0 END) as confirmed
+        SELECT date(voted_at) as day,
+               COUNT(*) as attempts,
+               SUM(CASE WHEN IFNULL(already_voted, 0)=0 AND (error IS NULL OR error='') THEN 1 ELSE 0 END) as votes,
+               SUM(CASE WHEN confirmed=1 THEN 1 ELSE 0 END) as confirmed,
+               SUM(CASE WHEN IFNULL(already_voted, 0)=1 THEN 1 ELSE 0 END) as already_voted,
+               SUM(CASE WHEN IFNULL(already_voted, 0)=0 AND error IS NOT NULL AND error != '' THEN 1 ELSE 0 END) as errors
         FROM votes
         WHERE voted_at > date('now', '-7 days')
         GROUP BY date(voted_at)
@@ -520,13 +612,64 @@ def get_weekly_report() -> list[dict]:
 # ─── Proxy Operations ───
 
 def _normalize_proxy(proxy_str: str) -> Optional[str]:
-    """Parse 'ip:port[:user:pass]' and return a normalized string, or None on failure."""
+    """Parse common proxy formats and return a normalized scheme:// string."""
     if not proxy_str or not isinstance(proxy_str, str):
         return None
     s = proxy_str.strip()
     if not s:
         return None
-    # Strip optional scheme:// prefix (http://, socks5://, ...)
+
+    scheme = "http"
+    if "://" in s:
+        scheme, s = s.split("://", 1)
+        scheme = scheme.strip().lower()
+        if scheme not in _VALID_PROXY_TYPES:
+            return None
+
+    if any(ch.isspace() for ch in s):
+        return None
+
+    user = ""
+    pwd = ""
+    if "@" in s:
+        auth, host_port = s.rsplit("@", 1)
+        auth_parts = auth.split(":", 1)
+        if len(auth_parts) != 2 or not auth_parts[0] or not auth_parts[1]:
+            return None
+        user, pwd = auth_parts[0].strip(), auth_parts[1].strip()
+        parts = host_port.split(":")
+        if len(parts) != 2:
+            return None
+        host, port = parts[0].strip().lower(), parts[1].strip()
+    else:
+        parts = s.split(":")
+        if len(parts) == 2:
+            host, port = parts[0].strip().lower(), parts[1].strip()
+        elif len(parts) == 4:
+            host, port = parts[0].strip().lower(), parts[1].strip()
+            user, pwd = parts[2].strip(), parts[3].strip()
+            if not user or not pwd:
+                return None
+        else:
+            return None
+
+    if not host or not port.isdigit():
+        return None
+    port_i = int(port)
+    if port_i < 1 or port_i > 65535:
+        return None
+    if user:
+        return f"{scheme}://{user}:{pwd}@{host}:{port_i}"
+    return f"{scheme}://{host}:{port_i}"
+
+
+def _legacy_normalize_proxy(proxy_str: str) -> Optional[str]:
+    """Backward-compatible parser kept for old data migrations."""
+    if not proxy_str or not isinstance(proxy_str, str):
+        return None
+    s = proxy_str.strip()
+    if not s:
+        return None
     if "://" in s:
         s = s.split("://", 1)[1]
     if any(ch.isspace() for ch in s):
@@ -564,6 +707,7 @@ def add_proxy(proxy_str: str, proxy_type: str = "http") -> bool:
     normalized = _normalize_proxy(proxy_str)
     if not normalized:
         return False
+    ptype = normalized.split("://", 1)[0]
     conn = get_db()
     try:
         conn.execute(
