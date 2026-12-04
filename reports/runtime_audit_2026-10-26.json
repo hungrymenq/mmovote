@@ -1,0 +1,286 @@
+{
+  "database_check": "ok",
+  "daily": [
+    {
+      "day": "2026-10-17",
+      "attempts": 106,
+      "accounts": 44,
+      "confirmed": 41,
+      "rejected": 3,
+      "waiting": 0,
+      "deferred": 7
+    },
+    {
+      "day": "2026-10-18",
+      "attempts": 134,
+      "accounts": 44,
+      "confirmed": 38,
+      "rejected": 6,
+      "waiting": 0,
+      "deferred": 62
+    },
+    {
+      "day": "2026-10-19",
+      "attempts": 159,
+      "accounts": 45,
+      "confirmed": 38,
+      "rejected": 5,
+      "waiting": 0,
+      "deferred": 76
+    },
+    {
+      "day": "2026-10-20",
+      "attempts": 119,
+      "accounts": 44,
+      "confirmed": 34,
+      "rejected": 7,
+      "waiting": 0,
+      "deferred": 67
+    },
+    {
+      "day": "2026-10-21",
+      "attempts": 136,
+      "accounts": 43,
+      "confirmed": 38,
+      "rejected": 2,
+      "waiting": 0,
+      "deferred": 88
+    },
+    {
+      "day": "2026-10-22",
+      "attempts": 155,
+      "accounts": 44,
+      "confirmed": 40,
+      "rejected": 4,
+      "waiting": 0,
+      "deferred": 96
+    },
+    {
+      "day": "2026-10-23",
+      "attempts": 159,
+      "accounts": 44,
+      "confirmed": 38,
+      "rejected": 6,
+      "waiting": 0,
+      "deferred": 87
+    },
+    {
+      "day": "2026-10-24",
+      "attempts": 136,
+      "accounts": 44,
+      "confirmed": 42,
+      "rejected": 2,
+      "waiting": 0,
+      "deferred": 69
+    },
+    {
+      "day": "2026-10-25",
+      "attempts": 117,
+      "accounts": 45,
+      "confirmed": 40,
+      "rejected": 3,
+      "waiting": 1,
+      "deferred": 50
+    },
+    {
+      "day": "2026-10-26",
+      "attempts": 161,
+      "accounts": 44,
+      "confirmed": 40,
+      "rejected": 0,
+      "waiting": 3,
+      "deferred": 97
+    }
+  ],
+  "duplicate_confirmations": 0,
+  "errors": [
+    {
+      "reason": "Нет рабочего прокси",
+      "attempts": 740
+    },
+    {
+      "reason": "Страница входа не загрузилась",
+      "attempts": 77
+    },
+    {
+      "reason": "Таймаут страницы Chromium",
+      "attempts": 65
+    },
+    {
+      "reason": "Другие причины",
+      "attempts": 52
+    },
+    {
+      "reason": "Голос не найден в истории",
+      "attempts": 38
+    },
+    {
+      "reason": "Вход не выполнен",
+      "attempts": 9
+    },
+    {
+      "reason": "Ошибка учётных данных",
+      "attempts": 7
+    },
+    {
+      "reason": "Неопределённый результат клика",
+      "attempts": 3
+    },
+    {
+      "reason": "Блокировка аккаунта",
+      "attempts": 1
+    }
+  ],
+  "promos": [
+    {
+      "day": "2026-10-17",
+      "status": "failed",
+      "n": 2
+    },
+    {
+      "day": "2026-10-17",
+      "status": "success",
+      "n": 599
+    },
+    {
+      "day": "2026-10-17",
+      "status": "uncertain",
+      "n": 1
+    },
+    {
+      "day": "2026-10-24",
+      "status": "failed",
+      "n": 2
+    },
+    {
+      "day": "2026-10-24",
+      "status": "success",
+      "n": 600
+    }
+  ],
+  "active_accounts": 43,
+  "target_after_deletion": 0,
+  "log_errors": [
+    [
+      "[ERROR] mmovote.proxy: No адресов available в pool",
+      1186
+    ],
+    [
+      "[ERROR] mmovote.engine: Таймаут: поле email не найдено (страница не загрузилась/заблокирована)",
+      158
+    ],
+    [
+      "[ERROR] mmovote.engine: Ошибка входа для <почта>: Message: timeout: Timed out receiving message from renderer: <число>",
+      94
+    ],
+    [
+      "[ERROR] mmovote.engine: Не удалось загрузить страницу входа (отменено или ошибка сети)",
+      79
+    ],
+    [
+      "[ERROR] mmovote.engine: нет доступных рабочих прокси",
+      41
+    ],
+    [
+      "[ERROR] mmovote.engine: Не удалось подтвердить голос: на странице не появилось сообщение об успешном голосовании или ограничении",
+      41
+    ],
+    [
+      "[ERROR] mmovote.engine: Вход не удался (остались на странице авторизации)",
+      29
+    ],
+    [
+      "[ERROR] mmovote.engine: Ошибка сайта: Ошибка!",
+      8
+    ],
+    [
+      "[ERROR] mmovote.engine: Ошибка аккаунта или пароля; повторы остановлены: Ошибка сайта: Ошибка!",
+      7
+    ],
+    [
+      "[ERROR] mmovote: Ошибка фоновой проверки для <почта>: лимит Chromium занят другой операцией MMOVote",
+      6
+    ],
+    [
+      "[ERROR] mmovote.engine: Ползунок QapTcha не найден (попытка N/N)",
+      6
+    ],
+    [
+      "[ERROR] mmovote.engine: Не удалось загрузить страницу входа после очистки cookies",
+      4
+    ],
+    [
+      "[ERROR] mmovote.engine: Ошибка SSL-сертификата прокси (ERR_CERT_AUTHORITY_INVALID)",
+      2
+    ],
+    [
+      "[ERROR] mmovote: Ошибка фоновой проверки для <почта>: Страница истории MMOTOP не распознана; отрицательная проверка не засчитана",
+      1
+    ],
+    [
+      "[ERROR] mmovote.promo_voter: [Браузер N] Ошибка отправки промокода на <адрес> для chainsaw: Message: timeout: Timed out receiving message from renderer: <число>",
+      1
+    ],
+    [
+      "[ERROR] mmovote.promo_voter: [Браузер N] Ошибка отправки промокода на <адрес> для Онимаруу: Message: target frame detached: received Inspector.detached event",
+      1
+    ],
+    [
+      "[ERROR] mmovote.promo_voter: [Браузер N] Ошибка отправки промокода на <адрес> для Denmor: HTTPConnectionPool(host='localhost', port=N): Read timed out. (read timeout=N)",
+      1
+    ],
+    [
+      "[ERROR] mmovote.engine: Vote process error: Message: timeout: Timed out receiving message from renderer: <число>",
+      1
+    ]
+  ],
+  "pool_preparations": {
+    "count": 124,
+    "shortage": 91,
+    "recent": [
+      {
+        "at": "2026-10-26 08:02:57",
+        "checked": 120,
+        "safe": 16,
+        "target": 16
+      },
+      {
+        "at": "2026-10-26 09:03:00",
+        "checked": 140,
+        "safe": 9,
+        "target": 13
+      },
+      {
+        "at": "2026-10-26 10:01:27",
+        "checked": 60,
+        "safe": 14,
+        "target": 11
+      },
+      {
+        "at": "2026-10-26 11:02:35",
+        "checked": 100,
+        "safe": 7,
+        "target": 7
+      },
+      {
+        "at": "2026-10-26 12:00:33",
+        "checked": 20,
+        "safe": 5,
+        "target": 5
+      },
+      {
+        "at": "2026-10-26 13:00:36",
+        "checked": 20,
+        "safe": 8,
+        "target": 5
+      }
+    ]
+  },
+  "final_proxy_check": {
+    "checked": 478,
+    "safe": 27,
+    "target": 200,
+    "at": "2026-10-26T23:32:38.383643",
+    "new_vote_records": 0
+  }
+}
