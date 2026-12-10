@@ -26,6 +26,9 @@ def run_vote(account, is_cancelled=None):
     if block == 'cooldown':
         return {'success': True, 'already_voted': True, 'skipped': True,
                 'error': 'Аккаунт на индивидуальном кулдауне до разрешения сайта'}
+    if block in ('awaiting_confirm', 'uncertain'):
+        return {'success': True, 'skipped': True, 'awaiting_confirm': True,
+                'error': 'Голос уже отправлен и ожидает сверки в ЛК'}
     if block == 'running':
         return {'success': False, 'skipped': True, 'uncertain': True,
                 'error': 'Отправка уже выполняется; повторный запуск пропущен'}
@@ -34,7 +37,7 @@ def run_vote(account, is_cancelled=None):
         'vote',
         account['id'],
         {'server_id': server, 'nickname': account.get('nickname', '')},
-        allow_unconfirmed=True,
+        allow_unconfirmed=False,
         ignore_backoff=True,
     )
     if not task:
@@ -51,7 +54,7 @@ def run_vote(account, is_cancelled=None):
         return bool((is_cancelled and is_cancelled()) or account_vote_unavailable(account['id']))
     try:
         from utils.proxy_budget import ProxyBudget, proxy_budget_scope
-        with proxy_budget_scope(ProxyBudget()):
+        with proxy_budget_scope(ProxyBudget(cancelled=cancelled)):
             result = engine.run_account(
                 email=account['email'], password=account['password'],
                 nickname=account.get('nickname', ''), proxy=account.get('proxy', ''),
@@ -63,6 +66,8 @@ def run_vote(account, is_cancelled=None):
         logger.exception('Ошибка задачи голосования №%s', task['id'])
     finally:
         engine.close()
+        from db.models import close_db
+        close_db()
     result['task_id'] = task['id']
     if (not result.get('success') and not result.get('uncertain') and
             result.get('error') == 'нет доступных рабочих прокси'):
@@ -75,6 +80,12 @@ def run_vote(account, is_cancelled=None):
     if not result.get('uncertain') and result.get('error') == 'Отменено пользователем':
         state = 'cancelled'
     result['task_state'] = state
+    if config.USE_PROXY and result.get('proxy') and result.get('exit_ip') and state in ('awaiting_confirm', 'uncertain'):
+        try:
+            from db.models import claim_proxy_exit_ip
+            claim_proxy_exit_ip(result['proxy'], result['exit_ip'])
+        except Exception:
+            logger.warning('Не удалось зафиксировать выходной IP %s после отправки', result.get('exit_ip'))
     try:
         save_vote_result(account, result, server_id=server)
     except Exception:

@@ -11,6 +11,11 @@ import re
 import pytz
 import config
 
+if sys.stdout.encoding != 'utf-8':
+    sys.stdout.reconfigure(encoding='utf-8')
+if sys.stderr.encoding != 'utf-8':
+    sys.stderr.reconfigure(encoding='utf-8')
+
 
 def configure_windows_console(kernel32=None):
     """Выделение мышью в консоли бота не должно приостанавливать его вывод."""
@@ -115,9 +120,28 @@ class RussianLogFilter(logging.Filter):
     """Скрывать сетевые адреса с паролями в служебных сообщениях."""
     def filter(self, record):
         message = record.getMessage()
-        message = re.sub(r'(https?|socks[45])://[^\s/@]+:[^\s/@]+@', r'\1://***:***@', message)
+        message = re.sub(r'(https?)://[^\s/@]+:[^\s/@]+@', r'\1://***:***@', message)
         record.msg = message
         record.args = ()
+        return True
+
+
+# Потокобезопасное хранение текущего email аккаунта для логов.
+_thread_local = threading.local()
+
+
+def set_current_email(email: str):
+    """Установить текущий email аккаунта для контекста логов (вызывается из VoteEngine.run_account)."""
+    _thread_local.current_email = email or ""
+
+
+class EmailContextFilter(logging.Filter):
+    """Добавляет email аккаунта в начало каждой строки лога: [user@mail.ru] сообщение."""
+    def filter(self, record):
+        email = getattr(_thread_local, 'current_email', '')
+        if email and not getattr(record, '_email_added', False):
+            record.msg = f"[{email}] {record.msg}"
+            record._email_added = True
         return True
 
 
@@ -130,16 +154,15 @@ def setup_logging(filename='mmovote.log'):
     folder.mkdir(exist_ok=True)
     output = RotatingFileHandler(folder/filename, maxBytes=config.LOG_MAX_MB*1024*1024,
                                  backupCount=config.LOG_BACKUP_COUNT, encoding='utf-8', delay=True)
-    # Под контролем запускателя stderr хранит аварийные дампы, без копии обычного журнала.
     handlers = [output]
-    if os.getenv('MMOVOTE_SUPERVISED') != '1':
-        handlers.append(NonBlockingConsoleHandler())
-    elif os.getenv('MMOVOTE_WORKER_LOG_PIPE') == '1':
-        handlers.append(NonBlockingConsoleHandler(stream=sys.stdout))
+    # Всегда выводим логи в консоль (stdout), чтобы окно run_local.bat показывало действия бота
+    console_handler = logging.StreamHandler(sys.stdout)
+    handlers.append(console_handler)
     formatter = MoscowFormatter('%(asctime)s [%(levelname)s] %(name)s: %(message)s')
     for handler in handlers:
         handler.setFormatter(formatter)
         handler.addFilter(RussianLogFilter())
+        handler.addFilter(EmailContextFilter())
     logging.basicConfig(level=logging.INFO, handlers=handlers)
     # Полные сетевые исключения остаются на уровне отладки; итоги пулов — в INFO.
     for name in ('urllib3', 'apscheduler'):

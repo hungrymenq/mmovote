@@ -1,7 +1,11 @@
 """Устойчивая очередь, подтверждения и служебные данные без паролей."""
 import json
+import logging
 import os
+import sqlite3
 from datetime import timedelta
+
+logger = logging.getLogger("mmovote.runtime")
 
 
 def migrate_runtime(conn):
@@ -78,6 +82,19 @@ def migrate_runtime(conn):
     conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (3)")
     conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (4)")
     conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (5)")
+    # Мягкое удаление устаревших SOCKS4-прокси: поддерживаются HTTP, HTTPS и SOCKS5 (через локальный шлюз).
+    conn.execute(
+        "DELETE FROM proxies WHERE lower(type)='socks4' "
+        "OR lower(proxy) LIKE 'socks4://%'"
+    )
+    conn.execute(
+        "DELETE FROM proxy_ip_reservations WHERE lower(proxy) LIKE 'socks4://%'"
+    )
+    conn.execute(
+        "UPDATE accounts SET proxy='' WHERE lower(proxy) LIKE 'socks4://%'"
+    )
+    conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (6)")
+    conn.execute("INSERT OR IGNORE INTO schema_version(version) VALUES (7)")
     import hashlib
     for row in conn.execute("SELECT h.*,n.id AS current_nick_id FROM promo_history h JOIN promo_nicks n ON n.nick=h.nick WHERE h.status='uncertain'").fetchall():
         code_hash = hashlib.sha256(row['promo'].encode('utf-8')).hexdigest()
@@ -236,11 +253,15 @@ def recover_tasks():
         if state == 'uncertain' and row['kind'] == 'vote':
             payload = json.loads(row['payload'])
             # Голос мог уйти до падения: возвращаем его в очередь чтения истории.
-            conn.execute("""
-                INSERT OR IGNORE INTO votes(account_id,server_id,nickname,voted_at,status,error,attempt_key)
-                VALUES (?,?,?,?,'uncertain',?,?)
-            """, (row['target_id'], payload['server_id'], payload.get('nickname', ''), row['updated_at'],
-                  'Отправка прервана; ожидается проверка истории', f"task:{row['id']}:{row['attempts']}"))
+            try:
+                conn.execute("""
+                    INSERT OR IGNORE INTO votes(account_id,server_id,nickname,voted_at,status,error,attempt_key)
+                    VALUES (?,?,?,?,'uncertain',?,?)
+                """, (row['target_id'], payload['server_id'], payload.get('nickname', ''), row['updated_at'],
+                      'Отправка прервана; ожидается проверка истории', f"task:{row['id']}:{row['attempts']}"))
+            except sqlite3.IntegrityError:
+                # Аккаунт был удалён — голос не записываем, задачу всё равно восстанавливаем.
+                logger.warning(f'Задача #{row["id"]}: аккаунт {row["target_id"]} не найден, голос не записан в votes')
         count += 1
     conn.commit()
     return count

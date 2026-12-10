@@ -33,7 +33,10 @@ from db.models import (
     get_now, save_vote_result, add_audit_log,
 )
 from engine.voter import VoteEngine
-from utils.proxy import parse_proxy, get_proxy_formats_help, check_proxy, update_proxy_status, assign_proxy_to_account, import_proxies_from_text
+from utils.proxy import (
+    parse_proxy, get_proxy_formats_help, check_proxy, update_proxy_status,
+    assign_proxy_to_account, import_proxies_from_text, redact_proxy,
+)
 logger = logging.getLogger("mmovote.bot")
 import re
 EMAIL_RE = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$')
@@ -141,8 +144,11 @@ except Exception as patch_err:
 voting_in_progress = False
 voting_cancel_requested = False
 promo_activation_in_progress = False
+promo_cancel_requested = False
 voting_results = []
 voting_lock = asyncio.Lock()
+_promo_lock = asyncio.Lock()
+_voting_task = None
 voting_file_lock_fd = None
 
 
@@ -303,28 +309,12 @@ class PromoCache:
             self.flush()
 
     def flush(self):
-        """Force save all cached entries to DB"""
+        """Mark cache clean (записи promo_history сохраняются немедленно при каждой отправке)."""
         with self.lock:
             if not self.dirty:
                 return
-            from db.models import get_db, get_now
-            conn = get_db()
-            try:
-                today = get_now().strftime("%Y-%m-%d")
-                for nick, tab_indices in self.cache.items():
-                    for tab_index in tab_indices:
-                        existing = conn.execute(
-                            "SELECT 1 FROM promo_history WHERE nick=? AND tab_index=? AND status='success' AND date(sent_at)=?",
-                            (nick, tab_index, today)
-                        ).fetchone()
-                        if not existing:
-                            pass
-                conn.commit()
-                self.last_save = time.time()
-                self.dirty = False
-                logger.debug('Кеш промокодов синхронизирован с БД')
-            except Exception as e:
-                logger.warning(f'Ошибка синхронизации кеша: {e}')
+            self.last_save = time.time()
+            self.dirty = False
 
 # Global promo cache instance
 promo_cache = PromoCache()
@@ -453,12 +443,19 @@ def clear_pending_state(name: str, user_id: int) -> None:
     set_setting(name, "")
 
 def clear_user_navigation_state(user_id: int) -> None:
-    for key in _ADMIN_PENDING_KEYS:
-        set_setting(_pending_key(key, user_id), "")
-    set_setting(f"edit_user_{user_id}", "")
-    set_setting(f"delete_user_{user_id}", "")
-    set_setting(f"alert_{user_id}", "")
-    set_setting(f"waiting_receipt_{user_id}", "")
+    from db.models import get_db
+    keys = [_pending_key(key, user_id) for key in _ADMIN_PENDING_KEYS] + [
+        f"edit_user_{user_id}",
+        f"delete_user_{user_id}",
+        f"alert_{user_id}",
+        f"waiting_receipt_{user_id}",
+    ]
+    conn = get_db()
+    with conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES (?, '')",
+            [(key,) for key in keys],
+        )
 
 def build_payment_details_from_plan(plan: str) -> str:
     if plan.startswith("slots_"):
@@ -568,6 +565,7 @@ async def cmd_admin(client: Client, message: Message):
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("▶ Запустить" if not voting_in_progress else "⏹ Остановить",
                               callback_data="start_voting" if not voting_in_progress else "stop_voting")],
+        [InlineKeyboardButton("🔄 Сбросить", callback_data="reset_voting")],
         [InlineKeyboardButton("👥 Пользователи", callback_data="admin_users"),
          InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
          InlineKeyboardButton("🔌 Прокси", callback_data="admin_proxies")],
@@ -1460,6 +1458,7 @@ async def handle_callback(client: Client, callback: CallbackQuery):
         "start_voting": start_voting,
         "stop_voting": stop_voting,
         "confirm_stop_voting": confirm_stop_voting,
+        "reset_voting": reset_voting,
         "weekly_report": show_weekly_report,
         "show_logs": show_logs,
         "show_db_logs": show_db_logs,
@@ -1586,10 +1585,9 @@ async def user_accounts_menu(client: Client, callback: CallbackQuery):
         )
     else:
         from db.models import get_db
-        from datetime import datetime, timedelta
+        from datetime import datetime
         conn = get_db()
-        msk_now = datetime.utcnow() + timedelta(hours=3)
-        today_iso = msk_now.strftime("%Y-%m-%d")
+        today_iso = get_now().strftime("%Y-%m-%d")
         for acc in accounts:
             last_vote_row = conn.execute(
                 "SELECT * FROM votes WHERE account_id=? ORDER BY id DESC LIMIT 1",
@@ -1600,12 +1598,11 @@ async def user_accounts_menu(client: Client, callback: CallbackQuery):
             if last_vote_row:
                 vote = dict(last_vote_row)
                 try:
-                    dt = datetime.fromisoformat(vote["voted_at"])
-                    if dt.tzinfo is None:
-                        dt = dt.astimezone()
-                    import pytz
-                    dt_msk = dt.astimezone(pytz.timezone("Europe/Moscow"))
-                    vote_date_str = dt_msk.strftime("%Y-%m-%d")
+                    dt = datetime.fromisoformat(str(vote["voted_at"]).replace(" ", "T"))
+                    if dt.tzinfo is not None:
+                        import pytz
+                        dt = dt.astimezone(pytz.timezone("Europe/Moscow"))
+                    vote_date_str = dt.strftime("%Y-%m-%d")
                 except Exception:
                     vote_date_str = vote["voted_at"].replace("T", " ").split(" ")[0]
                 is_today = (vote_date_str == today_iso)
@@ -1827,7 +1824,7 @@ def _sync_check_vote_history(acc: dict, include_history: bool = False) -> dict:
 
     engine = VoteEngine(server_id=acc.get("server_id", ""))
     try:
-        engine._create_driver(proxy=proxy, email=acc.get("email", ""))
+        engine._create_browser(proxy=proxy, email=acc.get("email", ""))
         logged_in = engine.login(acc["email"], acc["password"])
         if not logged_in:
             login_error = engine.last_login_error or "не удалось войти"
@@ -1844,7 +1841,7 @@ def _sync_check_vote_history(acc: dict, include_history: bool = False) -> dict:
             return result
 
         engine._random_delay(2, 3)
-        history_rows = parse_vote_history_rows(engine.driver.page_source)
+        history_rows = parse_vote_history_rows(engine.page.content())
         result["history_rows"] = history_rows
         if include_history:
             result["details"] = _format_vote_history_details(history_rows)
@@ -1941,6 +1938,8 @@ def _sync_check_vote_history(acc: dict, include_history: bool = False) -> dict:
                 release_proxy(proxy)
             except Exception as release_error:
                 logger.warning(f'Не удалось освободить прокси проверки: {release_error}')
+        from db.models import close_db
+        close_db()
     return result
 
 
@@ -1981,7 +1980,7 @@ def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
     engine = VoteEngine()
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     try:
-        engine._create_driver(proxy=proxy)
+        engine._create_browser(proxy=proxy)
         login_success = False
         try:
             login_success = engine.login(acc["email"], acc["password"])
@@ -1989,22 +1988,22 @@ def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
             logger.error(f'Ошибка входа при получении скриншота: {lex}')
         result["login_success"] = login_success
         if login_success:
-            engine.driver.get(f"{config.MMOTOP_URL}/users/votes")
+            engine.page.goto(f"{config.MMOTOP_URL}/users/votes")
             engine._random_delay(4, 6)
             filename = f"votes_page_{acc_id}_{ts}.png"
             filepath = os.path.join("screenshots", filename)
             os.makedirs("screenshots", exist_ok=True)
-            engine.driver.save_screenshot(filepath)
+            engine.page.screenshot(path=filepath)
             result["success"] = True
             result["filepath"] = filepath
         else:
             filepath = ""
-            if engine.driver:
+            if engine.page:
                 try:
                     filename = f"login_failed_{acc_id}_{ts}.png"
                     filepath = os.path.join("screenshots", filename)
                     os.makedirs("screenshots", exist_ok=True)
-                    engine.driver.save_screenshot(filepath)
+                    engine.page.screenshot(path=filepath)
                 except Exception as sex:
                     logger.error(f'Не удалось сохранить скриншот ошибки входа: {sex}')
             result["filepath"] = filepath
@@ -2020,6 +2019,8 @@ def sync_run_screenshot_for_account(acc: dict, acc_id: int) -> dict:
                     release_proxy(proxy)
                 except Exception as release_error:
                     logger.warning(f'Не удалось освободить прокси скриншота: {release_error}')
+            from db.models import close_db
+            close_db()
     return result
 
 async def check_user_vote(client: Client, callback: CallbackQuery):
@@ -2257,16 +2258,16 @@ async def prompt_user_proxy_menu(client: Client, callback: CallbackQuery):
         pr = acc.get("proxy") or "бесплатные прокси бота"
         text += f"`{i}.` {acc['email']} (Ник: `{acc['nickname']}`) — прокси: `{pr}`\n"
     text += (
-        "\n**Чтобы привязать/изменить прокси для конкретного аккаунта, отправьте:**\n"
+        "\n**Чтобы привязать/изменить прокси для конкретного аккаунта, отправьте (HTTP/HTTPS/SOCKS5):**\n"
         "`НОМЕР:4:прокси`\n"
-        "*(Например: `1:4:socks5://user:pass@12.34.56.78:1080`)*\n\n"
+        "*(Например: `1:4:http://user:pass@12.34.56.78:8080`)*\n\n"
         "**Чтобы сбросить прокси и использовать бесплатные:**\n"
         "`НОМЕР:4:delete`\n\n"
         "**Чтобы загрузить прокси списком (каждый с новой строки):**\n"
         "Отправьте список прокси, и они автоматически распределятся по вашим аккаунтам по порядку.\n"
         "*(Пример списка:\n"
-        "`socks5://user:pass@1.1.1.1:1080`\n"
-        "`socks5://user:pass@2.2.2.2:1080`)*"
+        "`http://user:pass@1.1.1.1:8080`\n"
+        "`http://user:pass@2.2.2.2:8080`)*"
     )
     keyboard = InlineKeyboardMarkup([[
         InlineKeyboardButton("◀ В личный кабинет", callback_data="user_cabinet")
@@ -2318,7 +2319,7 @@ async def prompt_edit_my_account(client: Client, callback: CallbackQuery):
         "• `4` — личный прокси\n\n"
         "**Примеры:**\n"
         "• `1:2:SuperPlayer` — сменит ник у 1-го аккаунта\n"
-        "• `1:4:socks5://user:pass@1.2.3.4:1080` — привяжет личный прокси\n"
+        "• `1:4:http://user:pass@1.2.3.4:8080` или `1:4:socks5://user:pass@1.2.3.4:1080` — привяжет личный прокси\n"
         "• `1:4:delete` — сбросит прокси (будет использовать бесплатные прокси бота)"
     )
     await callback.message.edit_text(
@@ -2364,8 +2365,8 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
         for idx, p_str in enumerate(parsed_proxies):
             if idx < len(user_accounts):
                 acc = user_accounts[idx]
-                assign_proxy_to_account(acc["id"], p_str)
-                assigned_count += 1
+                if assign_proxy_to_account(acc["id"], p_str):
+                    assigned_count += 1
         reply_msg = (
             f"🔌 **Пакетный импорт личных прокси завершен**\n\n"
             f"✅ Успешно привязано прокси: `{assigned_count}` (к `{assigned_count}` из `{len(user_accounts)}` ваших аккаунтов).\n"
@@ -2489,10 +2490,11 @@ async def handle_user_edit_account(client: Client, message: Message, user_id: in
             parsed = parse_proxy(new_value)
             if not parsed:
                 await message.reply(
-                    "❌ **Неверный формат прокси.**\n"
+                    "❌ **Неверный формат прокси.** Поддерживаются HTTP, HTTPS и SOCKS5.\n"
                     "Примеры правильных форматов:\n"
-                    "• `http://user:pass@ip:port`\n"
                     "• `socks5://user:pass@ip:port`\n"
+                    "• `http://user:pass@ip:port`\n"
+                    "• `https://user:pass@ip:port`\n"
                     "• `ip:port`\n\n"
                     "Если хотите сбросить и использовать бесплатные, введите: `delete`",
                     reply_markup=InlineKeyboardMarkup([
@@ -2566,6 +2568,7 @@ async def show_admin_panel(client: Client, callback: CallbackQuery):
          InlineKeyboardButton("🧰 Состояние сервиса", callback_data="operations_status")],
         [InlineKeyboardButton("▶ Запустить" if not voting_in_progress else "⏹ Остановить",
                               callback_data="start_voting" if not voting_in_progress else "stop_voting")],
+        [InlineKeyboardButton("🔄 Сбросить", callback_data="reset_voting")],
         [InlineKeyboardButton("👥 Пользователи", callback_data="admin_users"),
          InlineKeyboardButton("📋 Аккаунты", callback_data="admin_accounts"),
          InlineKeyboardButton("🔌 Прокси", callback_data="admin_proxies")],
@@ -2692,9 +2695,10 @@ async def show_admin_proxies(client: Client, callback: CallbackQuery):
     text += (
         f"Автосбор добавляет адреса, пока в базе меньше {AUTO_PROXY_STORAGE_LIMIT}. "
         f"Ручная проверка берёт до {_PROXY_ADMIN_CHECK_LIMIT} адресов за раз.\n\n"
-        "📋 **Форматы добавления (каждый с новой строки):**\n"
-        "• `http://user:pass@host:port`\n"
+        "📋 **Форматы добавления (HTTP / HTTPS / SOCKS5, каждый с новой строки):**\n"
         "• `socks5://user:pass@host:port`\n"
+        "• `http://user:pass@host:port`\n"
+        "• `https://user:pass@host:port`\n"
         "• `host:port` (без схемы)\n\n"
         "Вы можете привязать прокси к конкретному аккаунту в разделе «📋 Аккаунты»."
     )
@@ -2716,19 +2720,19 @@ async def show_admin_proxies(client: Client, callback: CallbackQuery):
 async def prompt_scrape_sources(client: Client, callback: CallbackQuery):
     """Show options for scraping proxies"""
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌍 Geonode & others (HTTP)", callback_data="scrape_src_geonode")],
-        [InlineKeyboardButton("🐙 GitHub Lists (SOCKS5+HTTP)", callback_data="scrape_src_github")],
-        [InlineKeyboardButton("🌍 GoLogin (geoxy.io)", callback_data="scrape_src_gologin")],
+        [InlineKeyboardButton("🌍 Geonode & others (SOCKS5 + HTTP)", callback_data="scrape_src_geonode")],
+        [InlineKeyboardButton("🐙 GitHub Lists (SOCKS5 + HTTP)", callback_data="scrape_src_github")],
+        [InlineKeyboardButton("🌍 GoLogin (geoxy.io SOCKS5/HTTP)", callback_data="scrape_src_gologin")],
         [InlineKeyboardButton("🔥 Спарсить всё (All)", callback_data="scrape_src_all")],
         [InlineKeyboardButton("◀ Назад в прокси", callback_data="admin_proxies")],
     ])
     await callback.message.edit_text(
         "🌍 **Выбор источника для сбора прокси**\n\n"
-        "Выберите, с какого ресурса собрать бесплатные прокси:\n\n"
-        "1. **Geonode & others**: Geonode API + TheSpeedX + ProxyScrape v4 (HTTP).\n"
-        "2. **GitHub Lists**: monosans + TheSpeedX + jetkai + ShiftyTR + ProxyScrape (SOCKS5 + HTTP). "
+        "Выберите, с какого ресурса собрать бесплатные прокси (SOCKS5 + HTTP/HTTPS):\n\n"
+        "1. **Geonode & others**: Geonode API + TheSpeedX + ProxyScrape v3 + monosans.\n"
+        "2. **GitHub Lists**: monosans + TheSpeedX + ProxyScrape v4 + jetkai + ShiftyTR (SOCKS5 + HTTP). "
         "Прокси из этих репозиториев проверяются перед публикацией.\n"
-        "3. **GoLogin (geoxy.io)**: бесплатный пул GoLogin (socks5/elite).\n"
+        "3. **GoLogin (geoxy.io)**: бесплатный пул GoLogin (SOCKS5/HTTP/HTTPS).\n"
         "4. **Спарсить всё**: все источники одновременно.",
         reply_markup=keyboard,
         parse_mode=ParseMode.MARKDOWN
@@ -2739,9 +2743,9 @@ async def handle_scrape_proxies_by_src(client: Client, callback: CallbackQuery):
     """Scrape free proxies from selected source"""
     source = callback.data.split("_")[-1]  # geonode, gologin, github, all
     source_names = {
-        "geonode": "Geonode + TheSpeedX + ProxyScrape v4 (HTTP)",
-        "gologin": "GoLogin (geoxy.io)",
-        "github": "GitHub Lists (monosans + TheSpeedX + jetkai + ShiftyTR + ProxyScrape)",
+        "geonode": "Geonode + TheSpeedX + ProxyScrape v3 (SOCKS5/HTTP)",
+        "gologin": "GoLogin (geoxy.io SOCKS5/HTTP)",
+        "github": "GitHub Lists (monosans + TheSpeedX + ProxyScrape v4 + jetkai + ShiftyTR)",
         "all": "все источники (Geonode + GitHub + GoLogin)"
     }
     await callback.message.edit_text(
@@ -2814,7 +2818,6 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
     """Проверяет небольшую порцию и сохраняет результаты без удаления адресов."""
     from concurrent.futures import ThreadPoolExecutor
     from db.models import close_db, get_db
-    from utils.proxy import check_proxy_http_bin
 
     if _proxy_admin_check_lock.locked():
         await callback.answer("Проверка прокси уже выполняется.", show_alert=True)
@@ -2824,8 +2827,8 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
         await callback.answer()
         status = "working" if callback.data == "check_working_proxies" else "untested"
         proxies = get_db().execute(
-            "SELECT id, proxy FROM proxies WHERE status=? AND "
-            "(reserved_until IS NULL OR reserved_until<=?) ORDER BY last_checked, id LIMIT ?",
+            "SELECT id, proxy FROM proxies WHERE status=? AND type IN ('http','https') AND "
+            "(reserved_until IS NULL OR datetime(reserved_until)<=datetime(?)) ORDER BY last_checked, id LIMIT ?",
             (status, get_now().isoformat(), _PROXY_ADMIN_CHECK_LIMIT),
         ).fetchall()
         keyboard = InlineKeyboardMarkup([
@@ -2842,10 +2845,12 @@ async def handle_check_all_proxies(client: Client, callback: CallbackQuery):
 
         def check(proxy):
             try:
-                return check_proxy_http_bin(proxy["proxy"], timeout=5)
+                return check_proxy(proxy["proxy"], timeout=5, update_db=False)
             except Exception as error:
                 logger.warning("Не выполнена проверка прокси №%s (%s)", proxy["id"], type(error).__name__)
                 return None
+            finally:
+                close_db()
 
         def check_batch():
             working = failed = errors = 0
@@ -3092,8 +3097,8 @@ async def prompt_assign_proxy(client: Client, callback: CallbackQuery):
 async def start_voting(client: Client, callback: CallbackQuery):
     from bot.manual_vote_status import remember_start
     started_day = get_now().date()
-    global voting_in_progress, voting_results, voting_file_lock_fd, voting_cancel_requested
-    if voting_in_progress or voting_lock.locked():
+    global voting_in_progress, voting_results, voting_file_lock_fd, voting_cancel_requested, _voting_task
+    if voting_in_progress or voting_lock.locked() or (_voting_task is not None and not _voting_task.done()):
         await callback.answer("⚠️ Голосование уже запущено!", show_alert=True)
         return
     voting_cancel_requested = False
@@ -3111,7 +3116,7 @@ async def start_voting(client: Client, callback: CallbackQuery):
     voting_results = []
     try:
         remember_start(chat_id, message_id, len(accounts))
-        asyncio.create_task(run_voting_async(client, chat_id, accounts, message_id, started_day))
+        _voting_task = asyncio.create_task(run_voting_async(client, chat_id, accounts, message_id, started_day))
     except Exception:
         voting_in_progress = False
         _release_file_vote_lock(voting_file_lock_fd)
@@ -3136,9 +3141,35 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list, message
 
     try:
         async with voting_lock:
-            await progress(0)
-            results = await _run_voting_impl(client, chat_id, accounts, progress)
-            text = render_result(total, results, cancelled=voting_cancel_requested)
+            if config.USE_PROXY and not voting_cancel_requested:
+                from services.proxy_pool import prepare_proxy_pool, safe_group_count
+                needed_groups = max(total + 15, 60)
+                safe_now = safe_group_count(config.PROXY_READY_MAX_AGE_MINUTES)
+                if safe_now < min(needed_groups, 15):
+                    await update_status(
+                        client, chat_id, message_id,
+                        f"⏳ Ручной запуск\nПодготавливаю пул прокси для {total} акк. (готово: {safe_now})…",
+                        running=True,
+                    )
+                    prep_timeout = min(config.PROXY_PREPARE_TIMEOUT, 120)
+                    prep_res = await asyncio.to_thread(
+                        prepare_proxy_pool,
+                        total,
+                        cancelled=lambda: voting_cancel_requested,
+                        target_override=needed_groups,
+                        timeout_override=prep_timeout,
+                    )
+                    set_setting("last_proxy_pool_prepare", get_now().isoformat())
+                    logger.info(
+                        "Подготовка прокси перед ручным запуском: проверено %s, безопасных групп %s",
+                        prep_res["checked"], prep_res["safe"],
+                    )
+            if voting_cancel_requested:
+                text = render_result(total, [], cancelled=True)
+            else:
+                await progress(0)
+                results = await _run_voting_impl(client, chat_id, accounts, progress)
+                text = render_result(total, results, cancelled=voting_cancel_requested)
     except Exception:
         logger.exception("Не удалось завершить ручной запуск")
         text = "❌ Ручной запуск завершился технической ошибкой. Проверьте общий список голосов."
@@ -3197,6 +3228,39 @@ async def confirm_stop_voting(client: Client, callback: CallbackQuery):
         parse_mode=ParseMode.MARKDOWN
     )
     await callback.answer("Голосование останавливается", show_alert=True)
+
+async def reset_voting(client: Client, callback: CallbackQuery):
+    """Полный сброс состояния: ошибки аккаунтов, сегодняшние голоса, ожидания прокси и сверки."""
+    global voting_in_progress, voting_cancel_requested, voting_file_lock_fd, _voting_task
+
+    if voting_lock.locked() or (_voting_task is not None and not _voting_task.done()):
+        voting_cancel_requested = True
+        await callback.answer(
+            "⏹ Голосование ещё завершает работу браузера. Запрошена остановка; повторите сброс после завершения.",
+            show_alert=True,
+        )
+        return
+
+    # Сбрасываем флаги
+    voting_in_progress = False
+    voting_cancel_requested = False
+
+    # Освобождаем файловый замок если он у нас
+    if voting_file_lock_fd is not None:
+        _release_file_vote_lock(voting_file_lock_fd)
+        voting_file_lock_fd = None
+
+    # Сбрасываем ошибки, сегодняшние голоса, ожидания прокси/сверки и зависшие задачи
+    from db.models import force_reset_all_accounts
+    force_reset_all_accounts()
+
+    # Обновляем админ-панель
+    await show_admin_panel(client, callback)
+
+    await callback.answer(
+        "🔄 Сброс выполнен: ошибки, сегодняшние голоса и ожидания прокси/проверок очищены",
+        show_alert=True,
+    )
 
 async def show_weekly_report(client: Client, callback: CallbackQuery):
     report = get_weekly_report()
@@ -3287,12 +3351,13 @@ async def prompt_add_account(client: Client, callback: CallbackQuery):
 
 async def prompt_add_proxy(client: Client, callback: CallbackQuery):
     await callback.message.edit_text(
-        "🔌 **Добавление прокси**\n\n"
+        "🔌 **Добавление прокси (HTTP / HTTPS / SOCKS5)**\n\n"
         "Каждый с новой строки:\n"
+        "`socks5://user:pass@1.2.3.4:1080`\n"
         "`http://user:pass@1.2.3.4:8080`\n"
-        "`socks5://user:pass@5.6.7.8:1080`\n"
+        "`https://user:pass@5.6.7.8:8443`\n"
         "`1.2.3.4:3128`\n\n"
-        "Или просто пришли файл `proxies.txt`.",
+        "Или просто пришли файл `.txt` со списком прокси.",
         reply_markup=InlineKeyboardMarkup([[
             InlineKeyboardButton("◀ Отмена", callback_data="admin_panel")
         ]]),
@@ -3508,12 +3573,11 @@ async def update_bot_from_github(client: Client, callback: CallbackQuery):
         _bot_update_lock.release()
 
 async def restart_bot(client: Client, callback: CallbackQuery):
-    """Directly restart the bot by calling restart.sh without pulling from git"""
+    """Safely stop scheduler/browsers/SQLite and exit so watchdog restarts the process."""
     await callback.message.edit_text("♻️ **Перезапуск бота...**", parse_mode=ParseMode.MARKDOWN)
     await callback.answer()
     project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # Save restart information so the bot can edit the message on startup
     import json
     try:
         restart_info_path = os.path.join(project_root, "restart_info.json")
@@ -3524,25 +3588,40 @@ async def restart_bot(client: Client, callback: CallbackQuery):
             }, rf)
     except Exception as rex:
         logger.error(f'Не удалось сохранить сведения о перезапуске: {rex}')
-    if os.name == "nt":
 
-        # Windows restart logic: exit with code 5, telling run.bat to loop and restart
-        await _clean_shutdown(client)
+    try:
+        import main
+        if getattr(main, "scheduler", None) and main.scheduler.running:
+            main.scheduler.shutdown(wait=False)
+    except Exception as e:
+        logger.error(f'Ошибка остановки планировщика при перезапуске: {e}')
+
+    try:
+        VoteEngine.cleanup_registered_orphans(include_current_owner=True)
+    except Exception:
+        pass
+
+    try:
+        from db.models import close_db
+        close_db()
+    except Exception:
+        pass
+
+    if os.name == "nt":
         os._exit(5)
     else:
-
-        # Linux/Termux restart logic
         restart_script = os.path.join(project_root, "restart.sh")
-        subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
-        subprocess.Popen(
-            ["bash", restart_script],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            cwd=project_root,
-            start_new_session=True
-        )
-        await _clean_shutdown(client)
-        os._exit(0)
+        if os.path.exists(restart_script):
+            subprocess.run(["chmod", "+x", restart_script], capture_output=True, cwd=project_root)
+            subprocess.Popen(
+                ["bash", restart_script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=project_root,
+                start_new_session=True,
+            )
+            os._exit(0)
+        os._exit(5)
 
 # ─── HELP AND NAV ───
 
@@ -3938,7 +4017,7 @@ async def handle_text_message(client: Client, message: Message):
         is_add_account = (
             len(parts) >= 2
             and "@" in parts[0]
-            and not any(parts[0].lower().startswith(p) for p in ["http", "https", "socks4", "socks5"])
+            and not any(parts[0].lower().startswith(p) for p in ["http", "https"])
         )
         if is_add_account:
             set_setting(f"edit_user_{user_id}", "")
@@ -4013,7 +4092,7 @@ async def handle_text_message(client: Client, message: Message):
         edit_pending = get_pending_state("edit_account_pending", user_id)
         if edit_pending == "1" and ":" in text:
             clear_pending_state("edit_account_pending", user_id)
-            parts = text.strip().split(":", 2)  # max 3 parts: num:pass:nick
+            parts = text.strip().split(":", 3)  # up to 4 parts: num:field:pass[:nick]
             await handle_edit_account_by_number(client, message, parts)
             return
 
@@ -4033,14 +4112,21 @@ async def handle_text_message(client: Client, message: Message):
                 if 1 <= num <= len(accounts):
                     acc = accounts[num - 1]
                     from utils.proxy import assign_proxy_to_account
-                    assign_proxy_to_account(acc["id"], proxy_str)
-                    await message.reply(
-                        f"🔗 **Прокси назначен**\n"
-                        f"Аккаунт: `{acc['email']}`\n"
-                        f"Прокси: `{proxy_str[:50]}`",
-                        reply_markup=keyboard,
-                        parse_mode=ParseMode.MARKDOWN
-                    )
+                    if assign_proxy_to_account(acc["id"], proxy_str):
+                        await message.reply(
+                            f"🔗 **Прокси назначен**\n"
+                            f"Аккаунт: `{acc['email']}`\n"
+                            f"Прокси: `{redact_proxy(proxy_str)[:50]}`",
+                            reply_markup=keyboard,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
+                    else:
+                        await message.reply(
+                            "❌ **Неверный формат прокси.** Поддерживаются HTTP, HTTPS и SOCKS5.\n\n"
+                            + get_proxy_formats_help(),
+                            reply_markup=keyboard,
+                            parse_mode=ParseMode.MARKDOWN
+                        )
                 else:
                     await message.reply("❌ Неверный номер", reply_markup=keyboard)
             except (ValueError, IndexError):
@@ -4054,15 +4140,15 @@ async def handle_text_message(client: Client, message: Message):
     lines = text.strip().split('\n')
     single_line = text.strip()
 
-    # Detect: starts with protocol  OR  ip:port format (no @ sign)
+    # Detect: starts with HTTP/HTTPS/SOCKS5 protocol OR ip:port format (no @ sign)
     is_proxy_text = (
-        any(single_line.startswith(p) for p in ["http://", "https://", "socks4://", "socks5://"])
+        any(single_line.lower().startswith(p) for p in ["http://", "https://", "socks5://", "socks5h://"])
         or (":" in single_line and "@" not in single_line
             and single_line.count(":") == 1 and " " not in single_line
             and parse_proxy(single_line) is not None)
 
-        # GoLogin single line check
-        or (parse_proxy(single_line) is not None and any(p in single_line.lower() for p in ["socks5", "socks4", "http", "https"]))
+        # GoLogin single line check (HTTP/HTTPS/SOCKS5)
+        or (parse_proxy(single_line) is not None and any(p in single_line.lower() for p in ["http", "https", "socks5"]))
 
         # Multi-line: all lines look like proxies
         or (len(lines) > 1 and all(
@@ -4071,6 +4157,16 @@ async def handle_text_message(client: Client, message: Message):
         ))
     )
     if is_proxy_text:
+        if not await is_admin_user(user_id):
+            await message.reply(
+                "ℹ️ Чтобы привязать личный HTTP/HTTPS/SOCKS5 прокси к своему аккаунту, "
+                "откройте **👤 Личный кабинет → ⚙️ Личный прокси**.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("👤 Личный кабинет", callback_data="user_cabinet")
+                ]]),
+                parse_mode=ParseMode.MARKDOWN
+            )
+            return
         keyboard = InlineKeyboardMarkup([
             [InlineKeyboardButton("🔌 Список прокси", callback_data="admin_proxies")],
             [InlineKeyboardButton("📊 Админ-панель", callback_data="admin_panel")]
@@ -4660,6 +4756,8 @@ async def user_promocodes(client: Client, callback: CallbackQuery):
                     emoji_list.append("✅")
                 elif st == "failed":
                     emoji_list.append("❌")
+                elif st == "uncertain":
+                    emoji_list.append("⚠️")
                 else:
                     emoji_list.append("⏳")
             status_line = " ".join(f"{i+1}:{emoji_list[i]}" for i in range(5))
@@ -5020,7 +5118,7 @@ async def promo_clear_today_cb(client: Client, callback: CallbackQuery):
 async def promo_run_activation_cb(client: Client, callback: CallbackQuery):
     user_id = callback.from_user.id
     global promo_activation_in_progress
-    if promo_activation_in_progress:
+    if promo_activation_in_progress or _promo_lock.locked():
         await callback.answer("❌ Авто-ввод уже запущен!", show_alert=True)
         return
 
@@ -5049,7 +5147,7 @@ async def promo_run_activation_cb(client: Client, callback: CallbackQuery):
 async def promo_run_super_puck_cb(client: Client, callback: CallbackQuery):
     user_id = callback.from_user.id
     global promo_activation_in_progress
-    if promo_activation_in_progress:
+    if promo_activation_in_progress or _promo_lock.locked():
         await callback.answer("❌ Авто-ввод уже запущен!", show_alert=True)
         return
 
@@ -5061,10 +5159,10 @@ async def promo_run_super_puck_cb(client: Client, callback: CallbackQuery):
     if not has_promos:
         await callback.answer("❌ Нет ни одного заданного промокода для активации", show_alert=True)
         return
+    workers = min(3, config.MAX_CONCURRENT_VOTES)
     status_msg = await callback.message.edit_text(
-        "🚀 **СУПЕР-ПУК АКТИВИРОВАН!** (3 браузера параллельно)\n\n"
-        "Запускаю 3 экземпляра браузера для одновременного ввода промокодов.\n"
-        "Ники делятся на 3 потока — скорость ×3!\n\n"
+        f"🚀 **СУПЕР-ПУК АКТИВИРОВАН!** ({workers} браузера параллельно)\n\n"
+        f"Запускаю {workers} экземпляра браузера для одновременного ввода промокодов.\n"
         "По завершении вы получите отчет в этом чате.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("🛑 Остановить ввод", callback_data="promo_stop_activation")],
@@ -5077,11 +5175,11 @@ async def promo_run_super_puck_cb(client: Client, callback: CallbackQuery):
     asyncio.create_task(run_promo_activation_task(client, user_id, status_msg.id, super_puck=True))
 
 async def promo_stop_activation_cb(client: Client, callback: CallbackQuery):
-    global promo_activation_in_progress
-    if not promo_activation_in_progress:
+    global promo_activation_in_progress, promo_cancel_requested
+    if not promo_activation_in_progress and not _promo_lock.locked():
         await callback.answer("Ввод промокодов не активен", show_alert=True)
         return
-    promo_activation_in_progress = False
+    promo_cancel_requested = True
     await callback.message.edit_text(
         "🛑 **Отправлен запрос на остановку авто-ввода.**\n"
         "Бот завершит текущую операцию и остановит процесс.",
@@ -5096,10 +5194,8 @@ async def run_promo_activation_task(
 ):
     from db.models import get_all_promo_nicks
     from engine.promo_voter import create_engine
-    global promo_activation_in_progress
-    # Guard: do not allow concurrent runs from any call path
-    # (scheduled job, discord auto-launch, or manual button press)
-    if promo_activation_in_progress:
+    global promo_activation_in_progress, promo_cancel_requested
+    if promo_activation_in_progress or _promo_lock.locked():
         logger.warning('Активация промокодов уже выполняется; повторный запуск пропущен')
         try:
             await client.send_message(
@@ -5109,326 +5205,329 @@ async def run_promo_activation_task(
         except Exception:
             pass
         return False
-    promo_activation_in_progress = True
-    try:
-        promo_cache.load(force=True)
-        nicks_data = get_all_promo_nicks()
 
-        if forms is None:
-            from utils.discord_parser import FORM_NUMBERS
-            forms = []
-            for number in FORM_NUMBERS:
-                code = get_setting(f"promo_code_{number}").strip()
-                link = get_setting(f"promo_link_{number}").strip()
-                if code and link:
-                    forms.append((number - 1, code, link))
-    except Exception as prepare_error:
-        promo_activation_in_progress = False
-        logger.error(f'Не удалось подготовить ввод промокодов: {prepare_error}')
+    async with _promo_lock:
+        promo_activation_in_progress = True
+        promo_cancel_requested = False
         try:
+            promo_cache.load(force=True)
+            nicks_data = get_all_promo_nicks()
+
+            if forms is None:
+                from utils.discord_parser import FORM_NUMBERS
+                forms = []
+                for number in FORM_NUMBERS:
+                    code = get_setting(f"promo_code_{number}").strip()
+                    link = get_setting(f"promo_link_{number}").strip()
+                    if code and link:
+                        forms.append((number - 1, code, link))
+        except Exception as prepare_error:
+            promo_activation_in_progress = False
+            logger.error(f'Не удалось подготовить ввод промокодов: {prepare_error}')
+            try:
+                await client.send_message(
+                    admin_tg_id,
+                    f"❌ **Не удалось подготовить ввод промокодов:** {prepare_error}",
+                )
+            except Exception:
+                pass
+            return False
+
+        if not nicks_data:
+            promo_activation_in_progress = False
+            await client.send_message(admin_tg_id, "❌ **Нет персонажей в базе данных для ввода промокодов.**")
+            return False
+
+        active_forms = forms
+        if not active_forms:
+            promo_activation_in_progress = False
+            await client.send_message(admin_tg_id, "❌ **Нет ни одной пары промокод/ссылка для запуска.**")
+            return False
+        nicks = [n["nick"] for n in nicks_data]
+        owners = {n["nick"]: n["owner_tg_id"] for n in nicks_data}
+        total_ops = len(nicks) * len(active_forms)
+        current_op = 0
+        if not status_msg_id:
+            try:
+                status_msg = await client.send_message(
+                    chat_id=admin_tg_id,
+                    text="🚀 **Запуск авто-ввода промокодов Rebirth...**"
+                )
+                status_msg_id = status_msg.id
+            except Exception:
+                pass
+
+        num_drivers = min(3, config.MAX_CONCURRENT_VOTES) if super_puck else 1
+        engine = None
+        try:
+            engine = await asyncio.to_thread(create_engine, num_drivers)
+        except Exception as create_ex:
+            promo_activation_in_progress = False
+            logger.error(f'Не удалось создать движок промокодов: {create_ex}')
             await client.send_message(
                 admin_tg_id,
-                f"❌ **Не удалось подготовить ввод промокодов:** {prepare_error}",
+                f"❌ **Не удалось запустить браузер промокодов:** {create_ex}",
             )
-        except Exception:
-            pass
-        return False
-
-    if not nicks_data:
-        promo_activation_in_progress = False
-        await client.send_message(admin_tg_id, "❌ **Нет персонажей в базе данных для ввода промокодов.**")
-        return False
-
-    active_forms = forms
-    if not active_forms:
-        promo_activation_in_progress = False
-        await client.send_message(admin_tg_id, "❌ **Нет ни одной пары промокод/ссылка для запуска.**")
-        return False
-    nicks = [n["nick"] for n in nicks_data]
-    owners = {n["nick"]: n["owner_tg_id"] for n in nicks_data}
-    total_ops = len(nicks) * len(active_forms)
-    current_op = 0
-    if not status_msg_id:
-        try:
-            status_msg = await client.send_message(
-                chat_id=admin_tg_id,
-                text="🚀 **Запуск авто-ввода промокодов Rebirth...**"
-            )
-            status_msg_id = status_msg.id
-        except Exception:
-            pass
-
-    # Create engine - use 3 drivers for super_puck mode
-    num_drivers = min(3, config.MAX_CONCURRENT_VOTES) if super_puck else 1
-    engine = None
-    try:
-        engine = await asyncio.to_thread(create_engine, num_drivers)
-    except Exception as create_ex:
-        promo_activation_in_progress = False
-        logger.error(f'Не удалось создать движок промокодов: {create_ex}')
-        await client.send_message(
-            admin_tg_id,
-            f"❌ **Не удалось запустить браузер промокодов:** {create_ex}",
-        )
-        return False
-    mode_text = " 🚀 **СУПЕР-ПУК** (3 браузера)" if super_puck else ""
-    success_count = 0
-    failed_count = 0
-    skipped_count = 0
-    user_notifications = {}  # owner_tg_id -> list of status lines
-    stopped_by_error = False
-    stopped_error_msg = ""
-    spinners = ["⏳", "⚙️", "🌀", "⚡"]
-    start_time = time.time()
-    last_status_update = 0
-    STATUS_UPDATE_INTERVAL = 2.0  # Update Telegram every 2 seconds
-
-    # Pre-warm all forms
-    if status_msg_id:
-        try:
-            await client.edit_message_text(
-                chat_id=admin_tg_id,
-                message_id=status_msg_id,
-                text=f"🔥 **Разогрев браузеров...**{mode_text}",
-                parse_mode=ParseMode.MARKDOWN
-            )
-        except Exception:
-            pass
-    logger.info(f'Подготовка {num_drivers} браузеров и {len(active_forms)} форм…')
-    try:
-        if hasattr(engine, "prewarm_all"):
-            await asyncio.to_thread(engine.prewarm_all, active_forms)
-        else:
-            await asyncio.to_thread(engine.prewarm_forms, active_forms)
-    except Exception as warm_ex:
-        promo_activation_in_progress = False
-        logger.error(f'Ошибка прогрева браузеров промокодов: {warm_ex}')
-        try:
-            close_method = engine.close_all if hasattr(engine, "close_all") else engine.close_driver
-            await asyncio.to_thread(close_method)
-        except Exception:
-            pass
-        await client.send_message(admin_tg_id, f"❌ **Ошибка прогрева форм:** {warm_ex}")
-        return False
-    logger.info('Подготовка завершена')
-
-    async def process_one_result(nick, res, num_index, promo, link):
-        nonlocal success_count, failed_count, skipped_count, stopped_by_error, stopped_error_msg, last_status_update, current_op
-        global promo_activation_in_progress
-        if not promo_activation_in_progress:
             return False
-        owner_id = owners.get(nick)
-        current_op += 1
+        mode_text = f" 🚀 **СУПЕР-ПУК** ({num_drivers} браузера)" if (super_puck and num_drivers > 1) else ""
+        success_count = 0
+        failed_count = 0
+        skipped_count = 0
+        user_notifications = {}
+        stopped_by_error = False
+        stopped_error_msg = ""
+        spinners = ["⏳", "⚙️", "🌀", "⚡"]
+        start_time = time.time()
+        last_status_update = 0
+        STATUS_UPDATE_INTERVAL = 2.0
 
-        # Batch status update - only every 2 seconds
-        now = time.time()
-        if status_msg_id and (now - last_status_update >= STATUS_UPDATE_INTERVAL or current_op == total_ops):
+        if status_msg_id:
             try:
-                pct = int(current_op / total_ops * 100) if total_ops > 0 else 0
-                spin = spinners[current_op % len(spinners)]
-                bar = "█" * (pct // 10) + "░" * (10 - (pct // 10))
-                elapsed = int(now - start_time)
-                elapsed_str = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
-                status_text = (
-                    f"{spin} **Выполняется авто-ввод промокодов Rebirth...**{mode_text}\n\n"
-                    f"⏱ **Прошло времени:** `{elapsed_str}`\n"
-                    f"📊 **Прогресс:** `[{bar}] {pct}%` ({current_op}/{total_ops})\n"
-                    f"👤 Персонаж: `{nick}`\n"
-                    f"🔑 Форма: `№{num_index+1}` (Код: `{promo}`)\n\n"
-                    f"├ ✅ Успешно: `{success_count}`\n"
-                    f"├ ❌ Ошибок: `{failed_count}`\n"
-                    f"└ 🔄 Пропущено: `{skipped_count}`"
-                )
-                try:
-                    await asyncio.wait_for(
-                        client.edit_message_text(
-                            chat_id=admin_tg_id,
-                            message_id=status_msg_id,
-                            text=status_text,
-                            reply_markup=InlineKeyboardMarkup([
-                                [InlineKeyboardButton("🛑 Остановить ввод", callback_data="promo_stop_activation")]
-                            ]),
-                            parse_mode=ParseMode.MARKDOWN
-                        ),
-                        timeout=5.0
-                    )
-                    last_status_update = now
-                except asyncio.TimeoutError:
-                    logger.warning('Таймаут обновления состояния в Telegram')
-                except Exception as edit_ex:
-                    logger.warning(f'Не удалось обновить состояние в Telegram: {edit_ex}')
-            except Exception as status_ex:
-                logger.debug(f'Не удалось обновить ход выполнения: {status_ex}')
-        actual_index = res.get("detected_index", num_index)
-        if res.get("error") == "already_submitted" or promo_cache.is_sent(nick, actual_index):
-            skipped_count += 1
-            return True
-        if res["success"]:
-            success_count += 1
-            promo_cache.mark_sent(nick, actual_index)
-            if owner_id:
-                user_notifications.setdefault(owner_id, []).append(
-                    f"• `{nick}`: Промокод №{actual_index+1} (`{promo}`) — ✅ Успешно"
-                )
-        else:
-            failed_count += 1
-            error_msg = res.get('error', 'ошибка ввода')
-            if res.get("uncertain"):
-                # Кнопка уже была нажата. Запоминаем попытку как обработанную,
-                # чтобы следующий автозапуск не отправил ту же форму повторно.
-                promo_cache.mark_sent(nick, actual_index)
-                error_msg = f"{error_msg}. Повторная отправка отключена во избежание дубля"
-            if owner_id:
-                user_notifications.setdefault(owner_id, []).append(
-                    f"• `{nick}`: Промокод №{actual_index+1} (`{promo}`) — ❌ Ошибка: {error_msg}"
-                )
-
-            # Detect critical Yandex validation errors
-            is_critical = "данные не соответствуют формату" in error_msg.lower() or "не все поля заполнены верно" in error_msg.lower()
-
-            # Send photo if screenshot is available (on error)
-            if res.get("screenshot") and os.path.exists(res["screenshot"]):
-                try:
-                    await asyncio.wait_for(
-                        client.send_photo(
-                            chat_id=owner_id,
-                            photo=res["screenshot"],
-                            caption=f"❌ Ошибка ввода промокода №{actual_index+1} для `{nick}`:\n`{error_msg}`",
-                            parse_mode=ParseMode.MARKDOWN
-                        ),
-                        timeout=10.0
-                    )
-                except Exception as photo_ex:
-                    logger.warning(f'Не удалось отправить скриншот: {photo_ex}')
-            if is_critical:
-                stopped_by_error = True
-                stopped_error_msg = f"Форма №{actual_index+1} / `{error_msg}`"
-                promo_activation_in_progress = False
-                logger.warning(f'Активация промокодов остановлена из-за ошибки: {error_msg}')
-                return False
-        return True
-    task_completed = False
-    try:
-        for form_idx, (num_index, promo, link) in enumerate(active_forms):
-            if not promo_activation_in_progress:
-                break
-            if super_puck and hasattr(engine, 'engines'):
-
-                # Process in micro-batches of size num_drivers for parallel execution with real-time updates
-                batch_size = engine.num_drivers
-                for i in range(0, len(nicks), batch_size):
-                    if not promo_activation_in_progress:
-                        break
-                    micro_chunk = nicks[i:i + batch_size]
-                    results = await asyncio.to_thread(
-                        engine.submit_batch, micro_chunk, promo, link, num_index,
-                        check_cache=lambda n, t: promo_cache.is_sent(n, t)
-                    )
-
-                    # Retry failed nicks in this batch once
-                    failed_chunk = []
-                    failed_indices = []
-                    for idx, (nick, res) in enumerate(zip(micro_chunk, results)):
-                        err_msg = res.get("error", "")
-                        is_critical = "данные не соответствуют формату" in err_msg.lower() or "не все поля заполнены верно" in err_msg.lower()
-                        if not res.get("success") and not is_critical and not res.get("uncertain"):
-                            failed_chunk.append(nick)
-                            failed_indices.append(idx)
-                    if failed_chunk:
-                        logger.info(f'Повтор обработки группы из {len(failed_chunk)}: {failed_chunk}')
-                        await asyncio.sleep(1.0)
-                        retry_results = await asyncio.to_thread(
-                            engine.submit_batch, failed_chunk, promo, link, num_index,
-                            check_cache=lambda n, t: promo_cache.is_sent(n, t)
-                        )
-                        for idx, res in zip(failed_indices, retry_results):
-                            results[idx] = res
-                    for nick, res in zip(micro_chunk, results):
-                        if not await process_one_result(nick, res, num_index, promo, link):
-                            break
-                    await asyncio.sleep(0.05)
-            else:
-
-                # Single engine - process sequentially and update progress bar in real time
-                for nick in nicks:
-                    if not promo_activation_in_progress:
-                        break
-                    max_retries = 2
-                    for attempt in range(max_retries):
-                        res = await asyncio.to_thread(
-                            engine.submit_promo, nick, promo, link, num_index,
-                            check_cache=lambda n, t: promo_cache.is_sent(n, t)
-                        )
-                        is_success = res.get("success", False)
-                        is_uncertain = res.get("uncertain", False)
-                        err_msg = res.get("error", "")
-                        is_critical = "данные не соответствуют формату" in err_msg.lower() or "не все поля заполнены верно" in err_msg.lower()
-                        if is_success or is_uncertain or is_critical or (attempt == max_retries - 1):
-                            if not await process_one_result(nick, res, num_index, promo, link):
-                                break
-                            break
-                        else:
-                            logger.warning(f'Повтор промокода {promo} для {nick} (попытка {attempt + 2}/{max_retries}) из-за ошибки: {err_msg}')
-                            await asyncio.sleep(1.0)
-                    await asyncio.sleep(0.05)
-            if stopped_by_error:
-                break
-        task_completed = bool(
-            promo_activation_in_progress and not stopped_by_error and failed_count == 0
-        )
-    except Exception as ex:
-        logger.error(f'Ошибка в задаче промокодов: {ex}')
-        await client.send_message(admin_tg_id, f"❌ **Ошибка в задаче ввода промокодов**: {ex}")
-        task_completed = False
-    finally:
-        promo_activation_in_progress = False
-        close_method = engine.close_all if hasattr(engine, "close_all") else engine.close_driver
-        await asyncio.to_thread(close_method)
-        promo_cache.flush()  # Flush cache to DB
-
-    # Final summary
-    elapsed_total = int(time.time() - start_time)
-    elapsed_str = f"{elapsed_total // 60:02d}:{elapsed_total % 60:02d}"
-    if stopped_by_error:
-        summary = (
-            f"⚠️ **Авто-ввод промокодов остановлен (критическая ошибка)**{mode_text}\n\n"
-            f"🛑 **Причина:** {stopped_error_msg}\n"
-            f"⏱ **Время работы:** `{elapsed_str}`\n"
-            f"✅ Успешно: `{success_count}` | ❌ Ошибок: `{failed_count}` | 🔄 Пропущено: `{skipped_count}`"
-        )
-    else:
-        summary = (
-            f"🏁 **Авто-ввод промокодов завершён**{mode_text}\n\n"
-            f"⏱ **Общее время:** `{elapsed_str}`\n"
-            f"✅ Успешно: `{success_count}` | ❌ Ошибок: `{failed_count}` | 🔄 Пропущено: `{skipped_count}`"
-        )
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("⚙️ Админка Промокодов", callback_data="admin_promocodes")],
-        [InlineKeyboardButton("📋 История сегодня", callback_data="promo_history_today")]
-    ])
-    if status_msg_id:
-        try:
-            await asyncio.wait_for(
-                client.edit_message_text(
+                await client.edit_message_text(
                     chat_id=admin_tg_id,
                     message_id=status_msg_id,
-                    text=summary,
-                    reply_markup=keyboard,
+                    text=f"🔥 **Разогрев браузеров...**{mode_text}",
                     parse_mode=ParseMode.MARKDOWN
-                ),
+                )
+            except Exception:
+                pass
+        logger.info(f'Подготовка {num_drivers} браузеров и {len(active_forms)} форм…')
+        try:
+            if hasattr(engine, "prewarm_all"):
+                await asyncio.to_thread(engine.prewarm_all, active_forms)
+            else:
+                await asyncio.to_thread(engine.prewarm_forms, active_forms)
+        except Exception as warm_ex:
+            promo_activation_in_progress = False
+            logger.error(f'Ошибка прогрева браузеров промокодов: {warm_ex}')
+            try:
+                close_method = engine.close_all if hasattr(engine, "close_all") else engine.close_driver
+                await asyncio.to_thread(close_method)
+            except Exception:
+                pass
+            await client.send_message(admin_tg_id, f"❌ **Ошибка прогрева форм:** {warm_ex}")
+            return False
+        logger.info('Подготовка завершена')
+
+        async def process_one_result(nick, res, num_index, promo, link):
+            nonlocal success_count, failed_count, skipped_count, stopped_by_error, stopped_error_msg, last_status_update, current_op
+            global promo_cancel_requested
+            owner_id = owners.get(nick)
+            current_op += 1
+
+            now = time.time()
+            if status_msg_id and (now - last_status_update >= STATUS_UPDATE_INTERVAL or current_op == total_ops):
+                try:
+                    pct = int(current_op / total_ops * 100) if total_ops > 0 else 0
+                    spin = spinners[current_op % len(spinners)]
+                    bar = "█" * (pct // 10) + "░" * (10 - (pct // 10))
+                    elapsed = int(now - start_time)
+                    elapsed_str = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+                    status_text = (
+                        f"{spin} **Выполняется авто-ввод промокодов Rebirth...**{mode_text}\n\n"
+                        f"⏱ **Прошло времени:** `{elapsed_str}`\n"
+                        f"📊 **Прогресс:** `[{bar}] {pct}%` ({current_op}/{total_ops})\n"
+                        f"👤 Персонаж: `{nick}`\n"
+                        f"🔑 Форма: `№{num_index+1}` (Код: `{promo}`)\n\n"
+                        f"├ ✅ Успешно: `{success_count}`\n"
+                        f"├ ❌ Ошибок: `{failed_count}`\n"
+                        f"└ 🔄 Пропущено: `{skipped_count}`"
+                    )
+                    try:
+                        await asyncio.wait_for(
+                            client.edit_message_text(
+                                chat_id=admin_tg_id,
+                                message_id=status_msg_id,
+                                text=status_text,
+                                reply_markup=InlineKeyboardMarkup([
+                                    [InlineKeyboardButton("🛑 Остановить ввод", callback_data="promo_stop_activation")]
+                                ]),
+                                parse_mode=ParseMode.MARKDOWN
+                            ),
+                            timeout=5.0
+                        )
+                        last_status_update = now
+                    except asyncio.TimeoutError:
+                        logger.warning('Таймаут обновления состояния в Telegram')
+                    except Exception as edit_ex:
+                        logger.warning(f'Не удалось обновить состояние в Telegram: {edit_ex}')
+                except Exception as status_ex:
+                    logger.debug(f'Не удалось обновить ход выполнения: {status_ex}')
+            actual_index = res.get("detected_index", num_index)
+            if res.get("error") == "already_submitted" or promo_cache.is_sent(nick, actual_index):
+                skipped_count += 1
+                return not promo_cancel_requested
+            if res["success"]:
+                success_count += 1
+                promo_cache.mark_sent(nick, actual_index)
+                if owner_id:
+                    user_notifications.setdefault(owner_id, []).append(
+                        f"• `{nick}`: Промокод №{actual_index+1} (`{promo}`) — ✅ Успешно"
+                    )
+            else:
+                failed_count += 1
+                error_msg = res.get('error', 'ошибка ввода')
+                if res.get("uncertain"):
+                    promo_cache.mark_sent(nick, actual_index)
+                    error_msg = f"{error_msg}. Повторная отправка отключена во избежание дубля"
+                if owner_id:
+                    user_notifications.setdefault(owner_id, []).append(
+                        f"• `{nick}`: Промокод №{actual_index+1} (`{promo}`) — ❌ Ошибка: {error_msg}"
+                    )
+
+                is_critical = "данные не соответствуют формату" in error_msg.lower() or "не все поля заполнены верно" in error_msg.lower()
+
+                if owner_id and res.get("screenshot") and os.path.exists(res["screenshot"]):
+                    try:
+                        await asyncio.wait_for(
+                            client.send_photo(
+                                chat_id=owner_id,
+                                photo=res["screenshot"],
+                                caption=f"❌ Ошибка ввода промокода №{actual_index+1} для `{nick}`:\n`{error_msg}`",
+                                parse_mode=ParseMode.MARKDOWN
+                            ),
+                            timeout=10.0
+                        )
+                    except Exception as photo_ex:
+                        logger.warning(f'Не удалось отправить скриншот: {photo_ex}')
+                if is_critical:
+                    stopped_by_error = True
+                    stopped_error_msg = f"Форма №{actual_index+1} / `{error_msg}`"
+                    logger.warning(f'Активация промокодов остановлена из-за ошибки: {error_msg}')
+                    return False
+            return not promo_cancel_requested
+
+        task_completed = False
+        try:
+            for _form_idx, (num_index, promo, link) in enumerate(active_forms):
+                if promo_cancel_requested or stopped_by_error:
+                    break
+                if super_puck and hasattr(engine, 'engines'):
+                    batch_size = engine.num_drivers
+                    for i in range(0, len(nicks), batch_size):
+                        if promo_cancel_requested or stopped_by_error:
+                            break
+                        micro_chunk = nicks[i:i + batch_size]
+                        results = await asyncio.to_thread(
+                            engine.submit_batch, micro_chunk, promo, link, num_index,
+                            check_cache=lambda n, t: promo_cache.is_sent(n, t)
+                        )
+
+                        failed_chunk = []
+                        failed_indices = []
+                        for idx, (_nick, res) in enumerate(zip(micro_chunk, results)):
+                            err_msg = res.get("error", "")
+                            is_critical = "данные не соответствуют формату" in err_msg.lower() or "не все поля заполнены верно" in err_msg.lower()
+                            if not res.get("success") and not is_critical and not res.get("uncertain"):
+                                failed_chunk.append(_nick)
+                                failed_indices.append(idx)
+                        if failed_chunk and not promo_cancel_requested:
+                            logger.info(f'Повтор обработки группы из {len(failed_chunk)}: {failed_chunk}')
+                            await asyncio.sleep(1.0)
+                            retry_results = await asyncio.to_thread(
+                                engine.submit_batch, failed_chunk, promo, link, num_index,
+                                check_cache=lambda n, t: promo_cache.is_sent(n, t)
+                            )
+                            for idx, res in zip(failed_indices, retry_results):
+                                results[idx] = res
+                        for nick, res in zip(micro_chunk, results):
+                            if not await process_one_result(nick, res, num_index, promo, link):
+                                break
+                        await asyncio.sleep(0.05)
+                else:
+                    for nick in nicks:
+                        if promo_cancel_requested or stopped_by_error:
+                            break
+                        max_retries = 2
+                        for attempt in range(max_retries):
+                            res = await asyncio.to_thread(
+                                engine.submit_promo, nick, promo, link, num_index,
+                                check_cache=lambda n, t: promo_cache.is_sent(n, t)
+                            )
+                            is_success = res.get("success", False)
+                            is_uncertain = res.get("uncertain", False)
+                            err_msg = res.get("error", "")
+                            is_critical = "данные не соответствуют формату" in err_msg.lower() or "не все поля заполнены верно" in err_msg.lower()
+                            if is_success or is_uncertain or is_critical or promo_cancel_requested or (attempt == max_retries - 1):
+                                await process_one_result(nick, res, num_index, promo, link)
+                                break
+                            else:
+                                logger.warning(f'Повтор промокода {promo} для {nick} (попытка {attempt + 2}/{max_retries}) из-за ошибки: {err_msg}')
+                                await asyncio.sleep(1.0)
+                        await asyncio.sleep(0.05)
+                if stopped_by_error or promo_cancel_requested:
+                    break
+            task_completed = bool(
+                not promo_cancel_requested and not stopped_by_error and failed_count == 0
+            )
+        except Exception as ex:
+            logger.error(f'Ошибка в задаче промокодов: {ex}')
+            await client.send_message(admin_tg_id, f"❌ **Ошибка в задаче ввода промокодов**: {ex}")
+            task_completed = False
+        finally:
+            promo_activation_in_progress = False
+            promo_cancel_requested = False
+            close_method = engine.close_all if hasattr(engine, "close_all") else engine.close_driver
+            await asyncio.to_thread(close_method)
+            promo_cache.flush()
+
+        # Отправка персональных уведомлений владельцам персонажей
+        for owner_id, lines in user_notifications.items():
+            if not owner_id or not lines:
+                continue
+            try:
+                report_text = "🎁 **Итоги активации промокодов Rebirth:**\n\n" + "\n".join(lines[:30])
+                if len(lines) > 30:
+                    report_text += f"\n\n...и ещё {len(lines) - 30} записей (смотрите в разделе Промокоды)."
+                await asyncio.wait_for(
+                    client.send_message(owner_id, report_text[:4000], parse_mode=ParseMode.MARKDOWN),
+                    timeout=8.0,
+                )
+            except Exception as notify_err:
+                logger.warning(f'Не удалось отправить отчёт промокодов пользователю {owner_id}: {notify_err}')
+
+        elapsed_total = int(time.time() - start_time)
+        elapsed_str = f"{elapsed_total // 60:02d}:{elapsed_total % 60:02d}"
+        if stopped_by_error:
+            summary = (
+                f"⚠️ **Авто-ввод промокодов остановлен (критическая ошибка)**{mode_text}\n\n"
+                f"🛑 **Причина:** {stopped_error_msg}\n"
+                f"⏱ **Время работы:** `{elapsed_str}`\n"
+                f"✅ Успешно: `{success_count}` | ❌ Ошибок: `{failed_count}` | 🔄 Пропущено: `{skipped_count}`"
+            )
+        else:
+            summary = (
+                f"🏁 **Авто-ввод промокодов завершён**{mode_text}\n\n"
+                f"⏱ **Общее время:** `{elapsed_str}`\n"
+                f"✅ Успешно: `{success_count}` | ❌ Ошибок: `{failed_count}` | 🔄 Пропущено: `{skipped_count}`"
+            )
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("⚙️ Админка Промокодов", callback_data="admin_promocodes")],
+            [InlineKeyboardButton("📋 История сегодня", callback_data="promo_history_today")]
+        ])
+        if status_msg_id:
+            try:
+                await asyncio.wait_for(
+                    client.edit_message_text(
+                        chat_id=admin_tg_id,
+                        message_id=status_msg_id,
+                        text=summary,
+                        reply_markup=keyboard,
+                        parse_mode=ParseMode.MARKDOWN
+                    ),
+                    timeout=5.0
+                )
+                return task_completed
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(
+                client.send_message(admin_tg_id, summary, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN),
                 timeout=5.0
             )
-            return task_completed
         except Exception:
             pass
-    try:
-        await asyncio.wait_for(
-            client.send_message(admin_tg_id, summary, reply_markup=keyboard, parse_mode=ParseMode.MARKDOWN),
-            timeout=5.0
-        )
-    except Exception:
-        pass
-    return task_completed
+        return task_completed
 
 # ─── SETUP ───
 

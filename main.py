@@ -84,32 +84,33 @@ _proxy_preparation_lock = asyncio.Lock()
 
 
 async def pre_vote_proxy_check():
-    """Ограничить частоту плановой массовой подготовки прокси."""
+    """Ограничить частоту плановой массовой подготовки прокси, если пул уже наполнен."""
+    from bot import handlers
     from db.models import get_active_accounts, get_setting, set_setting, get_now
-    from services.proxy_pool import prepare_proxy_pool
+    from services.proxy_pool import prepare_proxy_pool, safe_group_count
     from datetime import datetime, timedelta
     if _proxy_preparation_lock.locked():
         return
     async with _proxy_preparation_lock:
-        previous = get_setting('last_proxy_pool_prepare')
-        if previous:
-            try:
-                if timedelta(0) <= get_now() - datetime.fromisoformat(previous) < timedelta(hours=1):
-                    logger.info('Массовая проверка прокси уже запускалась в последний час')
-                    return
-            except ValueError:
-                pass
         required = len(get_active_accounts())
         if not required:
             return
+        safe_now = safe_group_count(config.PROXY_READY_MAX_AGE_MINUTES)
+        previous = get_setting('last_proxy_pool_prepare')
+        if previous and safe_now >= min(required, 5):
+            try:
+                if timedelta(0) <= get_now() - datetime.fromisoformat(previous) < timedelta(hours=1):
+                    logger.info('Массовая проверка прокси уже запускалась в последний час (готово групп: %s)', safe_now)
+                    return
+            except ValueError:
+                pass
         set_setting('last_proxy_pool_prepare', get_now().isoformat())
-        result = await asyncio.to_thread(prepare_proxy_pool, required)
+        result = await asyncio.to_thread(
+            prepare_proxy_pool,
+            required,
+            cancelled=lambda: handlers.voting_cancel_requested,
+        )
         logger.info('Подготовка прокси: проверено %s, безопасных групп %s', result['checked'], result['safe'])
-
-
-async def pre_vote_accounts_proxy_check():
-    """Личные прокси проверяются непосредственно перед браузером, без дублирования массовой проверки."""
-    logger.info('Актуальная проверка личного прокси будет выполнена перед голосованием')
 
 
 async def scheduled_vote(is_retry=False):
@@ -204,20 +205,21 @@ async def _scheduled_vote_impl(is_retry=False):
         logger.info('Нет аккаунтов, готовых к голосованию')
         return
     handlers.voting_in_progress = True
+    if config.USE_PROXY:
+        await pre_vote_proxy_check()
     try:
-        if config.USE_PROXY:
-            await pre_vote_proxy_check()
         results = await run_batch(bot_app, accounts,
                                   is_cancelled=lambda: handlers.voting_cancel_requested)
-        successful = sum(bool(r.get('success') and not r.get('skipped')) for r in results)
-        deferred = sum(bool(r.get('deferred') or r.get('skipped') or r.get('cancelled')) for r in results)
-        logger.info('Голосование завершено: %s успешных результатов, %s отложено, %s ошибок',
-                    successful, deferred, len(results)-successful-deferred)
-        set_setting('last_completed_vote_job', get_now().isoformat())
-        if successful:
-            set_setting('last_successful_vote_job', get_now().isoformat())
-    finally:
-        handlers.voting_in_progress = False
+    except asyncio.CancelledError:
+        logger.info('Запланированное голосование отменено пользователем (Ctrl+C). Корректно завершаем.')
+        results = []
+    successful = sum(bool(r.get('success') and not r.get('skipped')) for r in results)
+    deferred = sum(bool(r.get('deferred') or r.get('skipped') or r.get('cancelled')) for r in results)
+    logger.info('Голосование завершено: %s успешных результатов, %s отложено, %s ошибок',
+                successful, deferred, len(results)-successful-deferred)
+    set_setting('last_completed_vote_job', get_now().isoformat())
+    if successful:
+        set_setting('last_successful_vote_job', get_now().isoformat())
     # НЕ сбрасываем voting_in_progress здесь!
     # scheduled_vote() сбрасывает его в своём finally ПОСЛЕ возврата из этой функции.
     # Ранний сброс приводил к тому, что is_cancelled()=True срабатывал для ещё
@@ -225,117 +227,161 @@ async def _scheduled_vote_impl(is_retry=False):
 
 
 def verify_votes_sync() -> list[dict]:
-    """Сверить ожидающие отправки с историей MMOTOP (синхронная часть)."""
+    """Сверить ожидающие отправки с историей ЛК MMOTOP через строгий разбор таблицы."""
     from db.models import (
-        get_unconfirmed_votes, confirm_vote, mark_vote_not_found, defer_vote_check,
-        release_proxy, get_db, get_now,
+        close_db, get_unconfirmed_votes, confirm_vote, mark_vote_not_found,
+        defer_vote_check, release_proxy, get_db, update_proxy_status, get_account,
     )
     from engine.voter import VoteEngine
-    from utils.mmotop_history import parse_vote_history_rows, match_votes_to_history
     from services.login_guard import LOGIN_SITE_ERRORS
+    from utils.mmotop_history import HistoryFormatError, match_votes_to_history, parse_vote_history_rows
+    from utils.proxy import check_proxy, parse_proxy, redact_proxy, resolve_and_verify_proxy
+    from utils.proxy_budget import ProxyBudget, proxy_budget_scope
     import config
 
-    votes = get_unconfirmed_votes()
-    if not votes:
-        return []
+    try:
+        votes = get_unconfirmed_votes()
+        if not votes:
+            return []
 
-    logger.info(f'🔍 Проверка {len(votes)} неподтверждённых голосов в фоне…')
+        logger.info(f'🔍 Проверка {len(votes)} неподтверждённых голосов в ЛК…')
 
-    # Один MMOTOP email = один вход, даже если в старой БД сохранились дубли.
-    from collections import defaultdict
-    account_votes = defaultdict(list)
-    for v in votes:
-        account_votes[(v.get("email") or "").strip().casefold()].append(v)
+        from collections import defaultdict
+        account_votes = defaultdict(list)
+        for v in votes:
+            account_votes[(v.get("email") or "").strip().casefold()].append(v)
 
-    updates = [{"owner_tg_id": vote.get("owner_tg_id"), "id": vote.get("account_id"),
-                "email": vote.get("email"), "nickname": vote.get("nickname"),
-                "voted_at": vote.get("voted_at"), 'vote_id': vote['id'], 'check_ok': False} for vote in votes]
-    by_vote_id = {item['vote_id']: item for item in updates}
+        updates = [{
+            "owner_tg_id": vote.get("owner_tg_id"),
+            "id": vote.get("account_id"),
+            "email": vote.get("email"),
+            "nickname": vote.get("nickname"),
+            "voted_at": vote.get("voted_at"),
+            "vote_id": vote['id'],
+            "check_ok": False,
+        } for vote in votes]
+        by_vote_id = {item['vote_id']: item for item in updates}
 
-    for _email_key, v_list in account_votes.items():
-        first_vote = v_list[0]
-        email = first_vote["email"]
-        password = first_vote["password"]
-        proxy = first_vote["proxy"]
+        for _email_key, v_list in account_votes.items():
+            first_vote = v_list[0]
+            email = first_vote["email"]
+            password = first_vote["password"]
+            account_id = first_vote["account_id"]
+            vote_proxy = (first_vote.get("proxy") or "").strip()
 
-        logger.info(f'Фоновая проверка голосов для {email}...')
-        engine = None
-        try:
-            from db.models import get_account
-            current_account = get_account(v_list[0]['account_id'])
-            if not current_account or current_account['status'] != 'active':
-                logger.info('Чтение истории пропущено: аккаунт №%s отключён или удалён', v_list[0]['account_id'])
-                continue
-            engine = VoteEngine()
-            if config.USE_PROXY:
-                from utils.proxy import resolve_and_verify_proxy
-                from utils.proxy_budget import ProxyBudget, proxy_budget_scope
-                with proxy_budget_scope(ProxyBudget()):
-                    proxy = resolve_and_verify_proxy(proxy, force_check=True)
-                if not proxy:
-                    logger.warning(f'Нет рабочего прокси для проверки {email}, проверка пропущена…')
-                    for vote in v_list:
-                        defer_vote_check(vote["id"], 'Нет рабочего прокси для чтения истории')
+            logger.info(f'Проверка голосов в ЛК для {email} (прокси: {redact_proxy(vote_proxy) or "нет"})...')
+            engine = None
+            temp_proxy = ""
+            try:
+                current_account = get_account(account_id)
+                if not current_account or current_account['status'] != 'active':
+                    logger.info('Проверка пропущена: аккаунт №%s отключён или удалён', account_id)
                     continue
-            engine._create_driver(proxy=proxy, email=email)
+                engine = VoteEngine(server_id=current_account.get("server_id", ""))
 
-            logged_in = engine.login(email, password)
-            if logged_in:
-                loaded = engine._safe_get(f"{config.MMOTOP_URL}/users/votes")
-                if loaded:
-                    engine._random_delay(2, 3)
-                    history_rows = parse_vote_history_rows(engine.driver.page_source)
-                    matches = match_votes_to_history(v_list, history_rows)
+                proxy = ""
+                proxy_ok = False
+                if config.USE_PROXY:
+                    if vote_proxy and parse_proxy(vote_proxy):
+                        with proxy_budget_scope(ProxyBudget()):
+                            proxy_ok, _, _, _ = check_proxy(vote_proxy, timeout=10, save_to_pool=False)
+                        if proxy_ok:
+                            proxy = vote_proxy
+                        else:
+                            logger.warning(f'Прокси голосования {redact_proxy(vote_proxy)} не работает для {email}')
+                            try:
+                                conn = get_db()
+                                row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (vote_proxy,)).fetchone()
+                                if row:
+                                    update_proxy_status(row["id"], "failed")
+                            except Exception:
+                                pass
+
+                    if not proxy_ok:
+                        with proxy_budget_scope(ProxyBudget()):
+                            temp_proxy = resolve_and_verify_proxy("", force_check=True) or ""
+                        if temp_proxy:
+                            proxy = temp_proxy
+                            proxy_ok = True
+                            logger.info(f'Найден временный прокси для проверки {email}: {redact_proxy(proxy)}')
+
+                    if not proxy_ok:
+                        logger.error(f'Не удалось найти рабочий прокси для проверки ЛК {email}')
+                        for vote in v_list:
+                            defer_vote_check(vote["id"], 'Не удалось найти рабочий прокси для проверки ЛК')
+                        continue
+
+                engine._create_browser(proxy=proxy, email=email)
+                logged_in = engine.login(email, password)
+                if not logged_in:
+                    logger.warning(f'Не удалось войти для {email}: {engine.last_login_error}')
+                    from utils.account_errors import account_error_status
+                    account_status = account_error_status(engine.last_login_error)
+                    if account_status:
+                        conn = get_db()
+                        conn.execute(
+                            "UPDATE accounts SET status=? WHERE id=? AND status='active' AND deleted_at IS NULL",
+                            (account_status, account_id),
+                        )
+                        conn.commit()
                     for vote in v_list:
+                        reason = engine.last_login_error
+                        defer_vote_check(
+                            vote["id"],
+                            reason if account_status or reason in LOGIN_SITE_ERRORS
+                            else 'Не удалось войти для чтения ЛК',
+                        )
+                    continue
+
+                if not engine._safe_get(f"{config.MMOTOP_URL}/users/votes"):
+                    for vote in v_list:
+                        defer_vote_check(vote["id"], 'Не удалось загрузить страницу истории ЛК')
+                    continue
+
+                engine._random_delay(2, 3)
+                history_rows = parse_vote_history_rows(engine.page.content())
+                matches = match_votes_to_history(v_list, history_rows)
+
+                for vote in v_list:
+                    try:
                         if vote["id"] in matches:
                             if confirm_vote(vote["id"], matches[vote["id"]]):
-                                logger.info(f"✅ Голос подтверждён в фоне, запись {vote['id']}")
+                                logger.info(f"✅ Голос подтверждён в ЛК, запись {vote['id']}")
+                            else:
+                                logger.info(f"ℹ️ Запись {vote['id']} отмечена как дубль или уже подтверждена")
                         else:
                             rejected = mark_vote_not_found(vote["id"])
-                            state = "отклонён после повторных проверок" if rejected else "пока не найден"
-                            logger.info(f"ℹ️ Vote {vote['id']} {state} в истории MMOTOP")
+                            state = "отклонён после повторных проверок" if rejected else "пока не найден в ЛК"
+                            logger.info(f"ℹ️ Vote {vote['id']} {state}")
                         by_vote_id[vote['id']]['check_ok'] = True
-                else:
-                    logger.warning(f'Не удалось открыть историю голосов для {email}')
-                    for vote in v_list:
-                        defer_vote_check(vote["id"], 'Не удалось открыть историю голосов')
-            else:
-                logger.warning(f'Не удалось войти для {email}: {engine.last_login_error}')
-                from utils.account_errors import account_error_status
-                account_status = account_error_status(engine.last_login_error)
-                if account_status:
-                    conn = get_db()
-                    conn.execute("UPDATE accounts SET status=? WHERE id=? AND status='active' AND deleted_at IS NULL",
-                                 (account_status, v_list[0]['account_id']))
-                    conn.commit()
+                    except Exception as ex:
+                        logger.error(f'Ошибка обработки голоса {vote["id"]} для {email}: {ex}')
+                        defer_vote_check(vote["id"], str(ex))
+            except HistoryFormatError as fmt_err:
+                logger.warning(f'Страница истории MMOTOP не распознана для {email}: {fmt_err}')
                 for vote in v_list:
-                    reason = engine.last_login_error
-                    defer_vote_check(vote["id"], reason if account_status or reason in LOGIN_SITE_ERRORS
-                                     else 'Не удалось войти для чтения истории')
-        except Exception as ex:
-            logger.error(f'Ошибка фоновой проверки для {email}: {ex}')
-            # Не оставляем запись с last_checked=NULL: иначе планировщик будет
-            # снова пытаться проверить тот же аккаунт каждые 30 минут при
-            # постоянной ошибке браузера или MMOTOP.
-            for vote in v_list:
-                try:
-                    from utils.mmotop_history import HistoryFormatError
-                    reason = str(ex) if isinstance(ex, HistoryFormatError) else 'Техническая ошибка браузера или сети при чтении истории'
-                    defer_vote_check(vote["id"], reason)
-                except Exception as defer_error:
-                    logger.warning(
-                        f"Не удалось отложить повторную проверку голоса {vote['id']}: {defer_error}"
-                    )
-        finally:
-            if engine:
-                engine.close()
-            if proxy:
-                try:
-                    release_proxy(proxy)
-                except Exception as release_error:
-                    logger.warning(f'Не удалось освободить прокси проверки: {release_error}')
+                    defer_vote_check(vote["id"], str(fmt_err))
+            except Exception as ex:
+                logger.error(f'Ошибка фоновой проверки для {email}: {ex}')
+                for vote in v_list:
+                    try:
+                        defer_vote_check(vote["id"], str(ex))
+                    except Exception as defer_error:
+                        logger.warning(
+                            f"Не удалось отложить повторную проверку голоса {vote['id']}: {defer_error}"
+                        )
+            finally:
+                if engine:
+                    engine.close()
+                if temp_proxy:
+                    try:
+                        release_proxy(temp_proxy)
+                    except Exception:
+                        pass
 
-    return updates
+        return updates
+    finally:
+        close_db()
 
 
 async def verify_votes():
@@ -435,15 +481,6 @@ def reschedule_voting_jobs():
         if pre_hour < 0:
             pre_hour += 24
 
-    # Calculate pre-vote accounts proxy check time (15 min before)
-    acc_check_hour = vote_hour
-    acc_check_minute = vote_minute - 15
-    if acc_check_minute < 0:
-        acc_check_minute += 60
-        acc_check_hour -= 1
-        if acc_check_hour < 0:
-            acc_check_hour += 24
-
     # Calculate screenshot cleanup time (1 hour after)
     cleanup_hour = (vote_hour + 1) % 24
     cleanup_minute = vote_minute
@@ -461,22 +498,28 @@ def reschedule_voting_jobs():
 
     try:
         scheduler.reschedule_job(
-            "pre_vote_accounts_proxy_check",
-            trigger=CronTrigger(hour=acc_check_hour, minute=acc_check_minute, timezone=msk_tz)
-        )
-        logger.info(f'Изменено расписание pre_vote_accounts_proxy_check на {acc_check_hour:02d}:{acc_check_minute:02d} МСК')
-    except Exception as e:
-        logger.error(f'Ошибка изменения расписания pre_vote_accounts_proxy_check: {e}')
-        success = False
-
-    try:
-        scheduler.reschedule_job(
             "daily_vote",
             trigger=CronTrigger(hour=vote_hour, minute=vote_minute, timezone=msk_tz)
         )
         logger.info(f'Изменено расписание daily_vote на {vote_hour:02d}:{vote_minute:02d} МСК')
     except Exception as e:
         logger.error(f'Ошибка изменения расписания daily_vote: {e}')
+        success = False
+
+    try:
+        retry_start = 4 if vote_hour < 3 else vote_hour + 1
+        if retry_start <= 23:
+            scheduler.reschedule_job(
+                "hourly_retry_vote",
+                trigger=CronTrigger(hour=f"{retry_start}-23", minute="0", timezone=msk_tz),
+            )
+            scheduler.resume_job("hourly_retry_vote")
+            logger.info(f'Изменено расписание hourly_retry_vote на {retry_start:02d}:00–23:00 МСК')
+        else:
+            scheduler.pause_job("hourly_retry_vote")
+            logger.info('hourly_retry_vote поставлен на паузу (основное голосование в 23:xx МСК)')
+    except Exception as e:
+        logger.error(f'Ошибка изменения расписания hourly_retry_vote: {e}')
         success = False
 
     try:
@@ -514,11 +557,6 @@ async def reset_daily_votes_task():
         logger.info('✅ Дневные счётчики сброшены')
     except Exception as e:
         logger.error(f'Ошибка сброса дневных счётчиков: {e}')
-
-
-async def pre_warm_sign_in_pages():
-    """Подготовка пула использует общий ограниченный путь без повторного обхода адресов."""
-    await pre_vote_proxy_check()
 
 
 async def _stop_runtime_safely(app) -> None:
@@ -618,28 +656,7 @@ async def start_bot_async():
         coalesce=True,
         max_instances=1,
     )
-    
-    # Calculate pre-vote accounts proxy check time (15 min before)
-    acc_check_hour = vote_hour
-    acc_check_minute = vote_minute - 15
-    if acc_check_minute < 0:
-        acc_check_minute += 60
-        acc_check_hour -= 1
-        if acc_check_hour < 0:
-            acc_check_hour += 24
-            
-    # Schedule pre-vote accounts proxy check
-    scheduler.add_job(
-        pre_vote_accounts_proxy_check,
-        CronTrigger(hour=acc_check_hour, minute=acc_check_minute, timezone=msk_tz),
-        id="pre_vote_accounts_proxy_check",
-        name="Подготовка личных прокси",
-        replace_existing=True,
-        misfire_grace_time=900,  # 15 min grace time
-        coalesce=True,
-        max_instances=1,
-    )
-    
+
     # Schedule daily voting
     scheduler.add_job(
         scheduled_vote,
@@ -651,20 +668,24 @@ async def start_bot_async():
         coalesce=True,
         max_instances=1,
     )
-    
-    # Schedule hourly retry voting from 04:00 MSK to 23:00 MSK
+
+    # Schedule hourly retry voting strictly after daily_vote
+    retry_start = 4 if vote_hour < 3 else vote_hour + 1
+    retry_hours = f"{retry_start}-23" if retry_start <= 23 else "23"
     scheduler.add_job(
         scheduled_vote,
-        CronTrigger(hour='4-23', minute='0', timezone=msk_tz),
+        CronTrigger(hour=retry_hours, minute='0', timezone=msk_tz),
         kwargs={"is_retry": True},
         id="hourly_retry_vote",
-        name="Hourly retry vote task (04:00-23:00 MSK)",
+        name=f"Hourly retry vote task ({retry_hours} MSK)",
         replace_existing=True,
         misfire_grace_time=1800,
         coalesce=True,
         max_instances=1,
     )
-    
+    if retry_start > 23:
+        scheduler.pause_job("hourly_retry_vote")
+
     # Schedule daily screenshot cleanup
     scheduler.add_job(
         cleanup_old_screenshots,
@@ -676,25 +697,13 @@ async def start_bot_async():
         coalesce=True,
         max_instances=1,
     )
-    
+
     # Schedule daily votes reset at midnight MSK
     scheduler.add_job(
         reset_daily_votes_task,
         CronTrigger(hour=0, minute=0, timezone=msk_tz),
         id="daily_votes_reset",
         name="Сброс дневных счётчиков в полночь МСК",
-        replace_existing=True,
-        misfire_grace_time=3600,
-        coalesce=True,
-        max_instances=1,
-    )
-
-    # Schedule daily page pre-warming at 01:30 MSK
-    scheduler.add_job(
-        pre_warm_sign_in_pages,
-        CronTrigger(hour=1, minute=30, timezone=msk_tz),
-        id="page_pre_warming",
-        name="Подготовка пула прокси",
         replace_existing=True,
         misfire_grace_time=3600,
         coalesce=True,
@@ -733,7 +742,7 @@ async def start_bot_async():
                       args=[app], id="daily_maintenance", replace_existing=True,
                       max_instances=1, coalesce=True, misfire_grace_time=3600)
     scheduler.start()
-    logger.info(f'✅ Планировщик запущен (подготовка {pre_hour:02d}:{pre_minute:02d} МСК, аккаунты {acc_check_hour:02d}:{acc_check_minute:02d} МСК, голосование {vote_hour:02d}:{vote_minute:02d} МСК, очистка {cleanup_hour:02d}:{cleanup_minute:02d} МСК)')
+    logger.info(f'✅ Планировщик запущен (подготовка прокси {pre_hour:02d}:{pre_minute:02d} МСК, голосование {vote_hour:02d}:{vote_minute:02d} МСК, очистка {cleanup_hour:02d}:{cleanup_minute:02d} МСК)')
     
     # Start bot client
     logger.info('🤖 Запуск бота…')

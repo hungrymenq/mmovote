@@ -50,7 +50,14 @@ async def run_batch(client, accounts, is_cancelled=None, initiator=None, on_prog
 
     ticker = asyncio.create_task(progress())
     try:
-        results = await asyncio.gather(*workers, return_exceptions=True)
+        try:
+            results = await asyncio.gather(*workers, return_exceptions=True)
+        except asyncio.CancelledError:
+            logger.info("Задача массового голосования отменена пользователем (Ctrl+C). Корректно завершаем.")
+            for w in workers:
+                if not w.done():
+                    w.cancel()
+            results = []
     finally:
         ticker.cancel()
         try:

@@ -20,15 +20,17 @@ class ProxyBudget:
         self.seconds_left = seconds if seconds is not None else config.PROXY_SEARCH_TIMEOUT
         self.deadline = time.monotonic() + self.seconds_left
         self.search_depth = 0
+        self.paused_depth = 0
+        self._paused_at = None
         self.lock = threading.Lock()
         self.cancelled = cancelled
 
     @contextmanager
     def search(self):
-        """Считать время поиска, исключая Selenium между двумя поисками."""
+        """Считать время поиска, исключая работу браузера между поисками."""
         with self.lock:
             if self.search_depth == 0:
-                self.deadline = time.monotonic()+self.seconds_left
+                self.deadline = time.monotonic() + self.seconds_left
             self.search_depth += 1
         try:
             yield
@@ -36,10 +38,39 @@ class ProxyBudget:
             with self.lock:
                 self.search_depth -= 1
                 if self.search_depth == 0:
-                    self.seconds_left = max(0, self.deadline-time.monotonic())
+                    self.seconds_left = max(0, self.deadline - time.monotonic())
+
+    @contextmanager
+    def pause(self):
+        """Не учитывать время фонового пополнения пула в бюджете вызывающей операции."""
+        with self.lock:
+            if self.paused_depth == 0:
+                self._paused_at = time.monotonic()
+            self.paused_depth += 1
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.paused_depth -= 1
+                if self.paused_depth == 0 and self._paused_at is not None:
+                    self.deadline += max(0.0, time.monotonic() - self._paused_at)
+                    self._paused_at = None
+
+    def ensure_tail(self, min_checks: int = 4, min_seconds: float = 15.0):
+        """Гарантировать минимальный остаток бюджета для проверки свежего прокси после пополнения пула."""
+        if self.cancelled and self.cancelled():
+            return
+        with self.lock:
+            if self.remaining < min_checks:
+                self.remaining = min_checks
+            min_deadline = time.monotonic() + min_seconds
+            if self.deadline < min_deadline:
+                self.deadline = min_deadline
 
     def take(self):
         with self.lock:
+            if self.search_depth == 0:
+                self.deadline = time.monotonic() + self.seconds_left
             self.timeout(8)
             if self.remaining <= 0:
                 raise ProxyBudgetExceeded('Достигнут предел проверок прокси; задача отложена')

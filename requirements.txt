@@ -1,14 +1,16 @@
 # Проверенные версии окружения Python 3.11, 13.10.2026
-selenium==4.44.0
+patchright
+playwright
 psutil==7.2.2
 pyrogram==2.0.106
-tgcrypto==1.2.5
+# tgcrypto==1.2.5  # Отключено: не собирается на Windows без Visual C++, не требуется для работы бота
 apscheduler==3.11.2
 pytz==2026.2
 tzdata==2026.2
 aiofiles==25.1.0
 python-dotenv==1.2.2
-requests[socks]==2.34.2
+requests==2.34.2
+PySocks==1.7.1
 Pillow==12.2.0
 rich==15.0.0
 cryptography==48.0.0

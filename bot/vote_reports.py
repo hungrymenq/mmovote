@@ -91,29 +91,57 @@ def report_rows(chat_id, day):
     daily_time = get_setting('daily_vote_time', '01:00')
     clause = '' if admin else ' AND a.owner_tg_id=?'
     args = [] if admin else [chat_id]
-    accounts = conn.execute('SELECT a.id,a.email,a.nickname,a.server_id,a.owner_tg_id,a.status AS account_status,a.next_vote_allowed FROM accounts a '
-                            'WHERE a.deleted_at IS NULL AND a.status<>\'deleted\'' + clause + ' ORDER BY a.id', args).fetchall()
+    accounts = conn.execute(
+        "SELECT a.id,a.email,a.nickname,a.server_id,a.owner_tg_id,a.status AS account_status,a.next_vote_allowed "
+        "FROM accounts a WHERE a.deleted_at IS NULL AND a.status<>'deleted'" + clause + " ORDER BY a.id",
+        args,
+    ).fetchall()
+    if not accounts:
+        return []
+
+    confirmations = {
+        (r['account_id'], r['server_id']): r
+        for r in conn.execute(
+            'SELECT account_id,server_id,vote_id FROM vote_confirmations WHERE vote_day=?',
+            (day,),
+        ).fetchall()
+    }
+    votes_by_acc_srv = {}
+    for r in conn.execute(
+        'SELECT account_id,server_id,status,error,check_error,voted_at,last_checked '
+        'FROM votes WHERE substr(voted_at,1,10)=? ORDER BY id DESC',
+        (day,),
+    ).fetchall():
+        votes_by_acc_srv.setdefault((r['account_id'], r['server_id']), r)
+    tasks_by_key = {
+        r['task_key']: r
+        for r in conn.execute(
+            "SELECT task_key,state,next_attempt_at,last_error FROM task_queue WHERE kind='vote' AND substr(task_key,-10)=?",
+            (day,),
+        ).fetchall()
+    }
+    owners_by_id = {
+        r['tg_id']: r
+        for r in conn.execute('SELECT tg_id,status,subscription_until,trial_until,is_admin FROM users').fetchall()
+    }
+
     result = []
     for a in accounts:
         account = dict(a)
         server = a['server_id'] or SERVER_ID
-        confirmed = conn.execute('SELECT vote_id FROM vote_confirmations WHERE account_id=? AND server_id=? AND vote_day=?',
-                                 (a['id'], server, day)).fetchone()
-        vote = conn.execute('SELECT status,error,check_error,voted_at,last_checked FROM votes WHERE account_id=? '
-                            'AND server_id=? AND substr(voted_at,1,10)=? ORDER BY id DESC LIMIT 1',
-                            (a['id'], server, day)).fetchone()
-        task = conn.execute('SELECT state,next_attempt_at,last_error FROM task_queue WHERE task_key=?',
-                            (f"vote:{a['id']}:{server}:{day}",)).fetchone()
+        confirmed = confirmations.get((a['id'], server))
+        vote = votes_by_acc_srv.get((a['id'], server))
+        task = tasks_by_key.get(f"vote:{a['id']}:{server}:{day}")
         status = 'confirmed' if confirmed else (vote['status'] if vote else 'pending')
         if not confirmed and not vote and a['account_status'] != 'active':
             status = 'disabled'
-        owner = conn.execute('SELECT status,subscription_until,trial_until,is_admin FROM users WHERE tg_id=?', (a['owner_tg_id'],)).fetchone()
+        owner = owners_by_id.get(a['owner_tg_id'])
         if not confirmed and not vote and status == 'pending' and owner and not (owner['is_admin'] or a['owner_tg_id'] in ADMIN_IDS):
             if owner['status'] != 'active' or not any(value and value.replace(' ','T') >= now.isoformat() for value in (owner['subscription_until'], owner['trial_until'])):
                 status = 'no_subscription'
         if not confirmed and task and task['state'] in ('running', 'sending', 'cancelled', 'uncertain'):
             status = task['state']
-        if not confirmed and vote and (vote['status'] == 'deferred' or
+        if not confirmed and status != 'cancelled' and vote and (vote['status'] == 'deferred' or
                 (vote['status'] == 'attempted' and vote['error'] == 'нет доступных рабочих прокси')):
             status = 'deferred'
             if task and task['state'] in ('running', 'sending'):
@@ -161,18 +189,14 @@ def render_report(items, day, page=0, admin=True, health=None):
     page = max(0, min(int(page), pages - 1))
     counts = {status: sum(item['status'] == status for item in items) for status in LABELS}
     title = 'Голосование — общий список' if admin else 'Голосование — мои аккаунты'
-    lines = [f'<b>📋 {title}</b>', f'📅 {day} · время МСК', '',
+    lines = [f'📋 {title}', f'📅 {day} · время МСК', '',
              f"✅ Подтверждено: {counts['confirmed']} · ⏳ Ожидают: {sum(counts[s] for s in WAITING_STATUSES)}",
              f"ℹ️ Уже голосовали: {counts['already_voted']} · ❌ Ошибок: {sum(counts[s] for s in ERROR_STATUSES)}", '']
-    if counts['login_paused']:
-        lines.extend([f"⏸ Новые попытки приостановлены у {counts['login_paused']} аккаунтов: MMOTOP не показал форму входа.", ''])
     if counts['deferred']:
         lines.extend([f"🌐 Без рабочего прокси: {counts['deferred']}. Голосование ещё не отправлено; будет повтор.", ''])
         pool = (health or {}).get('proxy_pool') or {}
         if pool:
             lines.extend([f"Пул на {html.escape(pool.get('at','')[11:16])} МСК: {pool.get('safe',0)} доступных групп IP, нужно {pool.get('target',0)}.", ''])
-    if health and health.get('warning'):
-        lines.extend([html.escape(health['warning']), ''])
     for item in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
         label = html.escape((item.get('nickname') or item['email'])[:48])
         lines.append(f"{item['id']}. {label} — {_row_caption(item, day)}")

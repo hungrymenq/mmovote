@@ -230,6 +230,7 @@ def _inspect_promo_links(observations, codes, now):
     finally:
         if engine is not None:
             engine.close_driver()
+        close_db()
     return inspected
 
 
@@ -415,24 +416,40 @@ async def maybe_start_promo_activation(client):
     )
     if enabled and not running and (len(ready) == 5 or now.time() >= PROMO_DEADLINE):
         pending = [(form, marker) for form, marker in zip(ready, markers) if form[0] + 1 not in started]
-        nicks = get_all_promo_nicks() if pending and config.ADMIN_IDS else []
-        if nicks:
+        admin_id = config.ADMIN_IDS[0] if config.ADMIN_IDS else None
+        if admin_id is None and pending:
+            row = get_db().execute(
+                "SELECT tg_id FROM users WHERE is_admin=1 AND status='active' ORDER BY tg_id LIMIT 1"
+            ).fetchone()
+            admin_id = row["tg_id"] if row else None
+        nicks = get_all_promo_nicks() if pending and admin_id else []
+        if nicks and admin_id:
             forms, claimed = zip(*pending)
             handlers.promo_cache.load(force=True)
             remaining = tuple(
                 form for form in forms if any(not handlers.promo_cache.is_sent(row["nick"], form[0]) for row in nicks)
             )
-            connection = get_db()
-            with connection:
-                connection.executemany(
-                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')", [(key,) for key in claimed]
-                )
-            started.extend(form[0] + 1 for form in forms)
             if remaining:
-                _auto_activation_task = asyncio.create_task(
-                    handlers.run_promo_activation_task(client, config.ADMIN_IDS[0], forms=remaining)
-                )
+                async def _launch_and_track():
+                    ok = await handlers.run_promo_activation_task(client, admin_id, forms=remaining)
+                    if ok:
+                        connection = get_db()
+                        with connection:
+                            connection.executemany(
+                                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')",
+                                [(key,) for key in claimed],
+                            )
+                _auto_activation_task = asyncio.create_task(_launch_and_track())
+                started.extend(form[0] + 1 for form in remaining)
                 logger.info("Запущена активация форм Rebirth %s", ", ".join(str(form[0] + 1) for form in remaining))
+            else:
+                connection = get_db()
+                with connection:
+                    connection.executemany(
+                        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, '1')",
+                        [(key,) for key in claimed],
+                    )
+                started.extend(form[0] + 1 for form in forms)
 
     await update_promo_collection_status(client, ready, sorted(started), now, enabled)
 

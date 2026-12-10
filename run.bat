@@ -8,7 +8,7 @@ echo =========================================
 echo          Запуск бота MMOVote
 echo =========================================
 
-if exist venv\Scripts\python.exe goto python_ready
+if exist .venv\Scripts\python.exe goto python_ready
 python --version >nul 2>&1
 if errorlevel 1 (
     echo [ОШИБКА] Python не найден в PATH.
@@ -18,9 +18,9 @@ if errorlevel 1 (
 )
 
 :python_ready
-if not exist venv (
-    echo [ИНФО] Создание виртуального окружения...
-    python -m venv venv
+if not exist .venv (
+    echo [ИНФО] Создание виртуального окружения (uv)...
+    python -m venv .venv
     if errorlevel 1 (
         echo [ОШИБКА] Не удалось создать виртуальное окружение.
         pause
@@ -28,14 +28,21 @@ if not exist venv (
     )
 )
 
-call venv\Scripts\activate
+call .venv\Scripts\activate.bat
 
-if not exist venv\Lib\site-packages\selenium (
+if not exist .venv\Lib\site-packages\patchright (
     echo [ИНФО] Установка зависимостей...
     python -m pip install --upgrade pip
     python -m pip install -r requirements.txt
     if errorlevel 1 (
         echo [ОШИБКА] Не удалось установить зависимости.
+        pause
+        exit /b 1
+    )
+    echo [ИНФО] Установка Chromium для Patchright...
+    python -m patchright install chromium
+    if errorlevel 1 (
+        echo [ОШИБКА] Не удалось установить Chromium.
         pause
         exit /b 1
     )
@@ -53,7 +60,7 @@ set CRASH_COUNT=0
 
 :loop
 echo [ИНФО] Запускается контроль бота. Остановка: Ctrl+C.
-venv\Scripts\python.exe -B watchdog.py
+.venv\Scripts\python.exe -B watchdog.py
 set EXIT_CODE=%ERRORLEVEL%
 
 if %EXIT_CODE% equ 5 (

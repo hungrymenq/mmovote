@@ -362,6 +362,7 @@ def init_db(backup_before_migration: bool = False):
         ("status", "TEXT NOT NULL DEFAULT 'attempted'"),
         ("exit_ip", "TEXT DEFAULT ''"),
         ("check_count", "INTEGER DEFAULT 0"),
+        ("proxy", "TEXT DEFAULT ''"),
     ]:
         try:
             conn.execute(f"ALTER TABLE votes ADD COLUMN {col} {definition}")
@@ -570,7 +571,8 @@ def get_active_accounts(ignore_backoff: bool = False) -> list[dict]:
         placeholders = ",".join("?" for _ in admin_ids)
         admin_clause = f"u.tg_id IN ({placeholders}) OR "
         params.extend(admin_ids)
-    params.extend([now_str, now_str, now_str, str(config.SERVER_ID), today, today])
+    params.extend([now_str, now_str, now_str, str(config.SERVER_ID), today,
+                   str(config.SERVER_ID), today, str(config.SERVER_ID), today])
     backoff_clause = ""
     if not ignore_backoff:
         backoff_clause = """
@@ -600,12 +602,19 @@ def get_active_accounts(ignore_backoff: bool = False) -> list[dict]:
         )
         AND NOT EXISTS (
             SELECT 1 FROM votes v WHERE v.account_id=a.id
-            AND v.confirmed=1
+            AND v.server_id=COALESCE(NULLIF(a.server_id,''), ?)
             AND substr(v.voted_at,1,10)=?
+            AND (v.confirmed=1 OR v.status IN ('submitted','uncertain'))
         )
         AND NOT EXISTS (
             SELECT 1 FROM task_queue t WHERE t.target_id=a.id AND t.kind='vote'
-            AND t.state IN ('running','sending')
+            AND (
+                t.state IN ('running','sending')
+                OR (
+                    t.task_key='vote:'||a.id||':'||COALESCE(NULLIF(a.server_id,''), ?)||':'||?
+                    AND t.state IN ('awaiting_confirm','uncertain')
+                )
+            )
         ){backoff_clause}
         ORDER BY CASE WHEN a.last_vote IS NULL THEN 0 ELSE 1 END, a.last_vote ASC
     """
@@ -620,7 +629,7 @@ def get_active_accounts(ignore_backoff: bool = False) -> list[dict]:
 
 
 def vote_block_reason(account_id, server_id):
-    """Блокировка только при подтверждении за день, активном кулдауне сайта или текущей отправке."""
+    """Блокировка при подтверждении, ожидании сверки за день, активном кулдауне или текущей отправке."""
     conn = get_db()
     now = get_now()
     day = now.date().isoformat()
@@ -634,6 +643,12 @@ def vote_block_reason(account_id, server_id):
         (account_id, server_id, day)
     ).fetchone():
         return 'confirmed'
+    if conn.execute(
+        "SELECT 1 FROM votes WHERE account_id=? AND server_id=? AND substr(voted_at,1,10)=? "
+        "AND status IN ('submitted','uncertain')",
+        (account_id, server_id, day)
+    ).fetchone():
+        return 'awaiting_confirm'
     acc = conn.execute('SELECT next_vote_allowed FROM accounts WHERE id=?', (account_id,)).fetchone()
     if acc and acc['next_vote_allowed']:
         try:
@@ -641,11 +656,18 @@ def vote_block_reason(account_id, server_id):
                 return 'cooldown'
         except ValueError:
             pass
-    task = conn.execute(
+    if conn.execute(
         "SELECT 1 FROM task_queue WHERE target_id=? AND kind='vote' AND state IN ('running','sending')",
         (account_id,),
+    ).fetchone():
+        return 'running'
+    day_task = conn.execute(
+        "SELECT state FROM task_queue WHERE task_key=?",
+        (f"vote:{account_id}:{server_id}:{day}",),
     ).fetchone()
-    return 'running' if task else ''
+    if day_task and day_task['state'] in ('awaiting_confirm', 'uncertain'):
+        return 'awaiting_confirm'
+    return ''
 
 
 def update_account_status(account_id: int, status: str, votes_today: int = 0):
@@ -712,14 +734,26 @@ def update_account_after_vote(account_id: int, success: bool, error: str = "", p
 
 
 def reset_all_account_statuses():
-    """Reset status of error accounts to 'active' and clear last_vote/cooldown so they can retry"""
+    """Reset status of error accounts to 'active' and clear cooldown/failed tasks so they can retry."""
     conn = get_db()
-    conn.execute("""
-        UPDATE accounts 
-        SET status='active', last_vote=NULL, next_vote_allowed=NULL 
-        WHERE status='error'
-    """)
-    conn.commit()
+    now_iso = get_now().isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("""
+            UPDATE accounts
+            SET status='active', last_vote=NULL, next_vote_allowed=NULL, votes_today=0
+            WHERE status='error' AND deleted_at IS NULL
+        """)
+        conn.execute("""
+            UPDATE task_queue
+            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0,
+                updated_at=?, finished_at=?, last_error='Сброс ошибок администратором'
+            WHERE kind='vote' AND state IN ('failed', 'deferred')
+        """, (now_iso, now_iso))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def delete_account(account_id: int):
@@ -841,13 +875,14 @@ def save_vote_result(account: dict, result: dict,
             """
             INSERT INTO votes (
                 account_id, server_id, nickname, voted_at, screenshot_path,
-                already_voted, error, status, exit_ip, attempt_key
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                already_voted, error, status, exit_ip, attempt_key, proxy
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 account["id"], actual_server_id, actual_nickname, voted_at,
                 result.get("screenshot", ""), 1 if already_voted else 0,
                 error, vote_status, exit_ip, result.get('attempt_key'),
+                proxy,
             ),
         )
         vote_id = cursor.lastrowid
@@ -985,7 +1020,7 @@ def get_unconfirmed_votes(interval_hours: int = 3, min_age_hours: int = 3) -> li
     from services.vote_timing import HISTORY_TECHNICAL_RETRY_MINUTES
     technical_cutoff = (now - timedelta(minutes=HISTORY_TECHNICAL_RETRY_MINUTES)).isoformat()
     rows = conn.execute("""
-        SELECT v.*, a.email, a.password, a.proxy, a.owner_tg_id
+        SELECT v.*, a.email, a.password, a.owner_tg_id
         FROM votes v JOIN accounts a ON v.account_id = a.id
         WHERE v.confirmed = 0
           AND a.status='active' AND a.deleted_at IS NULL
@@ -1142,19 +1177,20 @@ def get_weekly_report() -> list[dict]:
 _PROXY_PORT_PROTOCOL_HINTS = {
     80: "http",
     443: "http",
+    1025: "socks5",
+    1080: "socks5",
+    1081: "socks5",
+    4145: "socks5",
+    4153: "socks5",
     8000: "http",
     8080: "http",
     8081: "http",
     8082: "http",
     8118: "http",
     8888: "http",
+    9050: "socks5",
     9090: "http",
     9999: "http",
-    1080: "socks5",
-    1081: "socks5",
-    4145: "socks5",
-    4153: "socks5",
-    9050: "socks5",
     10800: "socks5",
 }
 
@@ -1181,16 +1217,21 @@ def record_proxy_exit_ip(proxy_str: str, exit_ip: str) -> bool:
     if not exit_subnet:
         return False
     conn = get_db()
-    conn.execute(
-        """
-        UPDATE proxies
-        SET exit_ip=?, exit_subnet=?, exit_ip_checked_at=?
-        WHERE proxy=?
-        """,
-        (exit_ip, exit_subnet, get_now().isoformat(), proxy_str),
-    )
-    conn.commit()
-    return True
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            """
+            UPDATE proxies
+            SET exit_ip=?, exit_subnet=?, exit_ip_checked_at=?
+            WHERE proxy=?
+            """,
+            (exit_ip, exit_subnet, get_now().isoformat(), proxy_str),
+        )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def get_proxy_exit_ip(proxy_str: str) -> str:
@@ -1216,6 +1257,33 @@ def claim_proxy_exit_ip(proxy_str: str, exit_ip: str,
         return False
     if strict_subnet is None:
         strict_subnet = bool(getattr(config, "PROXY_STRICT_SUBNET_24", True))
+
+    # Если IGNORE_IP_LIMIT=True — пропускаем проверку 24-часового лимита IP
+    # и разрешаем использование любого прокси (для тестирования через HTTP).
+    if getattr(config, "IGNORE_IP_LIMIT", False):
+        conn = get_db()
+        now = get_now()
+        now_str = now.isoformat()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM proxy_ip_usage WHERE datetime(used_at) < datetime(?)", (now_str,))
+            conn.execute(
+                "INSERT INTO proxy_ip_usage (exit_ip, exit_subnet, proxy, used_at) VALUES (?, ?, ?, ?)",
+                (exit_ip, exit_subnet, proxy_str, now_str),
+            )
+            conn.execute(
+                """
+                UPDATE proxies
+                SET exit_ip=?, exit_subnet=?, exit_ip_checked_at=?, last_used=?
+                WHERE proxy=?
+                """,
+                (exit_ip, exit_subnet, now_str, now_str, proxy_str),
+            )
+            conn.commit()
+            return True
+        except Exception:
+            conn.rollback()
+            raise
 
     conn = get_db()
     now = get_now()
@@ -1394,7 +1462,7 @@ def _legacy_normalize_proxy(proxy_str: str) -> Optional[str]:
     return f"{ip}:{port_i}:{user}:{pwd}"
 
 
-_VALID_PROXY_TYPES = {"http", "https", "socks4", "socks5"}
+_VALID_PROXY_TYPES = {"http", "https", "socks5"}
 
 
 def add_proxy(proxy_str: str, proxy_type: str = "http") -> bool:
@@ -1437,20 +1505,24 @@ def get_proxies(status: str = "") -> list[dict]:
 
 
 def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
-    """Get a proxy that's confirmed working and hasn't been used recently, sorted by score, excluding reserved ones"""
+    """Get a proxy that's confirmed working and NOT assigned to any account."""
     conn = get_db()
     now = get_now()
     now_str = now.isoformat()
     cooldown_cutoff = (
-        now - timedelta(hours=int(getattr(config, "PROXY_IP_COOLDOWN_HOURS", 24)))
+        now - timedelta(hours=int(getattr(config, "PROXY_IP_COOLDOWN_HOURS", 2)))
     ).isoformat()
-    # 1. Предпочитать рабочие прокси, не использованные в настроенный период.
+    # 1. Предпочитать рабочие прокси, не использованные в настроенный период,
+    #    и НЕ привязанные ни к одному аккаунту.
     strict_subnet = 1 if getattr(config, "PROXY_STRICT_SUBNET_24", True) else 0
     row = conn.execute("""
         SELECT p.proxy FROM proxies p
         WHERE p.status='working'
         AND (p.last_used IS NULL OR datetime(p.last_used) < datetime(?))
         AND (p.reserved_until IS NULL OR datetime(p.reserved_until) < datetime(?))
+        AND p.proxy NOT IN (
+            SELECT proxy FROM accounts WHERE proxy IS NOT NULL AND proxy != ''
+        )
         AND NOT EXISTS (
             SELECT 1 FROM proxy_ip_usage u
             WHERE datetime(u.used_at) >= datetime(?)
@@ -1472,11 +1544,15 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
     if strict_24h:
         return None
         
-    # 2. Fall back to any working proxy sorted by score, and not currently reserved
+    # 2. Fall back to any working proxy sorted by score, and not currently reserved,
+    #    and not assigned to any account.
     row = conn.execute("""
         SELECT p.proxy FROM proxies p
         WHERE p.status='working'
         AND (p.reserved_until IS NULL OR datetime(p.reserved_until) < datetime(?))
+        AND p.proxy NOT IN (
+            SELECT proxy FROM accounts WHERE proxy IS NOT NULL AND proxy != ''
+        )
         AND NOT EXISTS (
             SELECT 1 FROM proxy_ip_usage u
             WHERE datetime(u.used_at) >= datetime(?)
@@ -1495,17 +1571,43 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
 
 
 def force_reset_all_accounts():
-    """Forcefully reset all accounts' last_vote/cooldown to NULL, votes_today to 0, and status to active"""
+    """Полный сброс перед повтором: ошибки аккаунтов, сегодняшние голоса, ожидания прокси и сверки ЛК."""
     conn = get_db()
-    conn.execute("""
-        UPDATE accounts
-        SET status='active', last_vote=NULL, next_vote_allowed=NULL, votes_today=0
-        WHERE deleted_at IS NULL AND status<>'deleted'
-    """)
-    conn.commit()
+    now = get_now()
+    today = now.date().isoformat()
+    now_iso = now.isoformat()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("""
+            UPDATE accounts
+            SET status='active', last_vote=NULL, next_vote_allowed=NULL, votes_today=0
+            WHERE deleted_at IS NULL AND status<>'deleted'
+        """)
+        conn.execute(
+            "DELETE FROM votes WHERE substr(voted_at, 1, 10)=? OR status IN ('uncertain', 'deferred', 'submitted')",
+            (today,),
+        )
+        conn.execute("DELETE FROM vote_confirmations WHERE vote_day=?", (today,))
+        conn.execute("""
+            UPDATE task_queue
+            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0,
+                updated_at=?, finished_at=?, last_error='Сброшено администратором'
+            WHERE kind='vote'
+              AND (
+                  substr(task_key, -10)=?
+                  OR state IN ('running', 'sending', 'uncertain', 'failed', 'deferred', 'awaiting_confirm', 'completed')
+              )
+        """, (now_iso, now_iso, today))
+        conn.execute("UPDATE proxies SET reserved_until=NULL WHERE reserved_until IS NOT NULL")
+        conn.execute("DELETE FROM proxy_ip_reservations")
+        conn.execute("DELETE FROM settings WHERE key='last_proxy_pool_prepare'")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     # Phase 2.3 - audit log
     try:
-        add_audit_log(0, "force_reset_all_accounts", "All accounts reset to active")
+        add_audit_log(0, "force_reset_all_accounts", "Full reset: accounts, today votes, proxy/check waits cleared")
     except Exception:
         pass
 
@@ -1520,20 +1622,37 @@ def update_proxy_last_used(proxy_str: str):
     conn.commit()
 
 
-def reserve_proxy(proxy_str: str, minutes: int = 10):
-    """Reserve a proxy for some minutes to avoid concurrent use in parallel threads"""
+def reserve_proxy(proxy: str, minutes: int = 120):
+    """Atomically reserve a proxy for N minutes. Insert if not exists."""
     conn = get_db()
-    until = (get_now() + timedelta(minutes=minutes)).isoformat()
-    conn.execute(
-        "UPDATE proxies SET reserved_until=? WHERE proxy=?",
-        (until, proxy_str)
-    )
-    conn.commit()
-    return True
+    now = get_now()
+    until = (now + timedelta(minutes=minutes)).isoformat()
+    now_str = now.isoformat()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT id FROM proxies WHERE proxy=?", (proxy,)).fetchone()
+        if row:
+            conn.execute(
+                "UPDATE proxies SET reserved_until=?, last_used=? WHERE id=?",
+                (until, now_str, row["id"])
+            )
+        else:
+            ptype = proxy.split("://", 1)[0].lower() if "://" in proxy else "http"
+            if ptype not in _VALID_PROXY_TYPES:
+                ptype = "http"
+            conn.execute(
+                "INSERT INTO proxies (proxy, type, status, reserved_until, last_used, score) VALUES (?, ?, 'working', ?, ?, 0)",
+                (proxy, ptype, until, now_str)
+            )
+        conn.commit()
+        return True
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def reserve_next_working_proxy(strict_24h: bool = True, minutes: int = 10) -> Optional[str]:
-    """Atomically pick and reserve the next free working proxy."""
+    """Atomically pick and reserve the next free working HTTP/HTTPS/SOCKS5 proxy."""
     conn = get_db()
     now = get_now()
     now_str = now.isoformat()
@@ -1557,8 +1676,13 @@ def reserve_next_working_proxy(strict_24h: bool = True, minutes: int = 10) -> Op
         row = conn.execute(f"""
             SELECT p.id, p.proxy FROM proxies p
             WHERE p.status='working'
+            AND p.type IN ('http', 'https', 'socks5')
             {last_used_filter}
             AND (p.reserved_until IS NULL OR datetime(p.reserved_until) < datetime(?))
+            AND p.proxy NOT IN (
+                SELECT proxy FROM accounts
+                WHERE proxy IS NOT NULL AND proxy != '' AND deleted_at IS NULL AND status != 'deleted'
+            )
             AND NOT EXISTS (
                 SELECT 1 FROM proxy_ip_usage u
                 WHERE datetime(u.used_at) >= datetime(?)
@@ -1572,8 +1696,7 @@ def reserve_next_working_proxy(strict_24h: bool = True, minutes: int = 10) -> Op
                 SELECT 1 FROM proxy_ip_reservations r WHERE r.expires_at>?
                   AND (r.exit_ip=p.exit_ip OR (?=1 AND r.exit_subnet=p.exit_subnet))
             )
-            ORDER BY CASE WHEN p.type IN ('http', 'https') THEN 0 ELSE 1 END ASC,
-                     p.score DESC,
+            ORDER BY p.score DESC,
                      p.last_used ASC NULLS FIRST
             LIMIT 1
         """, tuple(params)).fetchone()
@@ -1595,7 +1718,7 @@ def reserve_next_working_proxy(strict_24h: bool = True, minutes: int = 10) -> Op
 
 
 def reserve_working_proxy_for_check(minutes: int = 10) -> Optional[str]:
-    """Зарезервировать любой рабочий прокси для чтения истории, без расхода свежего IP."""
+    """Зарезервировать любой рабочий HTTP/HTTPS/SOCKS5-прокси для чтения истории, не трогая личные прокси аккаунтов."""
     conn = get_db()
     now = get_now()
     until = (now + timedelta(minutes=minutes)).isoformat()
@@ -1605,7 +1728,12 @@ def reserve_working_proxy_for_check(minutes: int = 10) -> Optional[str]:
             """
             SELECT id, proxy FROM proxies
             WHERE status='working'
+              AND type IN ('http', 'https', 'socks5')
               AND (reserved_until IS NULL OR datetime(reserved_until) < datetime(?))
+              AND proxy NOT IN (
+                  SELECT proxy FROM accounts
+                  WHERE proxy IS NOT NULL AND proxy != '' AND deleted_at IS NULL AND status != 'deleted'
+              )
             ORDER BY score DESC, last_checked DESC, id
             LIMIT 1
             """,
@@ -1639,64 +1767,66 @@ def release_proxy(proxy_str: str):
 
 def update_proxy_status(proxy_id: int, status: str, response_time: int = 0):
     conn = get_db()
-    row = conn.execute(
-        "SELECT status, success_count, fail_count, avg_latency_ms, jitter_ms FROM proxies WHERE id=?",
-        (proxy_id,)
-    ).fetchone()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT status, success_count, fail_count, avg_latency_ms, jitter_ms FROM proxies WHERE id=?",
+            (proxy_id,)
+        ).fetchone()
 
-    success_count = 0
-    fail_count = 0
-    avg_latency_ms = 1000.0
-    jitter_ms = 0.0
+        success_count = 0
+        fail_count = 0
+        avg_latency_ms = 1000.0
+        jitter_ms = 0.0
 
-    if row:
-        success_count = row["success_count"] or 0
-        fail_count = row["fail_count"] or 0
-        avg_latency_ms = row["avg_latency_ms"] or 1000.0
-        jitter_ms = row["jitter_ms"] or 0.0
+        if row:
+            success_count = row["success_count"] or 0
+            fail_count = row["fail_count"] or 0
+            avg_latency_ms = row["avg_latency_ms"] or 1000.0
+            jitter_ms = row["jitter_ms"] or 0.0
 
-    if status == "working":
-        success_count += 1
-        if response_time > 0:
-            if avg_latency_ms == 1000.0:
-                avg_latency_ms = float(response_time)
-            else:
-                avg_latency_ms = 0.7 * avg_latency_ms + 0.3 * float(response_time)
-            diff = abs(avg_latency_ms - float(response_time))
-            jitter_ms = 0.7 * jitter_ms + 0.3 * diff
-    elif status == "failed":
-        fail_count += 1
-        avg_latency_ms = min(avg_latency_ms + 500.0, 5000.0)
+        if status == "working":
+            success_count += 1
+            if response_time > 0:
+                if avg_latency_ms == 1000.0:
+                    avg_latency_ms = float(response_time)
+                else:
+                    avg_latency_ms = 0.7 * avg_latency_ms + 0.3 * float(response_time)
+                diff = abs(avg_latency_ms - float(response_time))
+                jitter_ms = 0.7 * jitter_ms + 0.3 * diff
+        elif status == "failed":
+            fail_count += 1
+            avg_latency_ms = min(avg_latency_ms + 500.0, 5000.0)
 
-    # Calculate score
-    total_attempts = success_count + fail_count
-    success_rate = (success_count / total_attempts) if total_attempts > 0 else 0.5
+        # Calculate score
+        total_attempts = success_count + fail_count
+        success_rate = (success_count / total_attempts) if total_attempts > 0 else 0.5
 
-    latency_score = 1000.0 / max(avg_latency_ms, 100.0)
-    reliability_score = success_rate * 30.0
-    penalty = fail_count * 5.0
-    stability_penalty = jitter_ms / 50.0
+        latency_score = 1000.0 / max(avg_latency_ms, 100.0)
+        reliability_score = success_rate * 30.0
+        penalty = fail_count * 5.0
+        stability_penalty = jitter_ms / 50.0
 
-    score = latency_score * 10.0 + reliability_score - penalty - stability_penalty
+        score = latency_score * 10.0 + reliability_score - penalty - stability_penalty
 
-    conn.execute("""
-        UPDATE proxies
-        SET status=?, last_checked=?, response_time_ms=?,
-            success_count=?, fail_count=?, avg_latency_ms=?,
-            jitter_ms=?, score=?, last_latency_check=?
-        WHERE id=?
-    """, (
-        status, get_now().isoformat(), response_time,
-        success_count, fail_count, avg_latency_ms,
-        jitter_ms, score, get_now().isoformat(), proxy_id
-    ))
-    conn.commit()
-    delay_hours = min(168, 2 ** min(fail_count, 7)) if status == 'failed' else 1
-    next_check = (get_now() + timedelta(hours=delay_hours)).isoformat()
-    conn.execute('UPDATE proxies SET next_check_at=? WHERE id=?', (next_check, proxy_id))
-    conn.commit()
-    # Технические результаты остаются в счётчиках прокси. Административный
-    # аудит не разрастается отдельной записью на каждую сетевую проверку.
+        now = get_now()
+        delay_hours = min(168, 2 ** min(fail_count, 7)) if status == 'failed' else 1
+        next_check = (now + timedelta(hours=delay_hours)).isoformat()
+        conn.execute("""
+            UPDATE proxies
+            SET status=?, last_checked=?, response_time_ms=?,
+                success_count=?, fail_count=?, avg_latency_ms=?,
+                jitter_ms=?, score=?, last_latency_check=?, next_check_at=?
+            WHERE id=?
+        """, (
+            status, now.isoformat(), response_time,
+            success_count, fail_count, avg_latency_ms,
+            jitter_ms, score, now.isoformat(), next_check, proxy_id
+        ))
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def delete_proxy(proxy_id: int):
