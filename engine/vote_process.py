@@ -246,16 +246,61 @@ def _poll_turnstile_token(page: Page, wait_seconds: float, step_ms: int = 500, c
     return _read_turnstile_token(page), False
 
 
+def _dismiss_page_overlays(page: Page) -> None:
+    """Закрывает видимые баннеры/оверлеи на странице, которые могут перекрывать Turnstile."""
+    overlay_selectors = (
+        ".cookie-banner button",
+        "[class*='cookie'] button",
+        "#onetrust-accept-btn-handler",
+        ".modal .close",
+        "button[aria-label*='Close' i]",
+        "button[aria-label*='Закрыть' i]",
+    )
+    for sel in overlay_selectors:
+        try:
+            loc = page.locator(sel)
+            if _safe_count(loc) > 0 and loc.first.is_visible():
+                loc.first.click(timeout=1500)
+                page.wait_for_timeout(200)
+        except Exception:
+            continue
+
+
+def _scroll_turnstile_into_center(page: Page, iframe_locator) -> None:
+    """Скроллит Turnstile iframe ровно по центру экрана и делает паузу 550–950 мс."""
+    scrolled = False
+    try:
+        iframe_locator.evaluate(
+            "(el) => el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'})"
+        )
+        scrolled = True
+    except Exception:
+        pass
+    if not scrolled:
+        try:
+            iframe_locator.scroll_into_view_if_needed()
+            scrolled = True
+        except Exception:
+            pass
+    if not scrolled:
+        try:
+            page.evaluate(
+                "() => { const el = document.querySelector(\"iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']\"); "
+                "if (el) el.scrollIntoView({block: 'center', inline: 'center'}); }"
+            )
+        except Exception:
+            pass
+    page.wait_for_timeout(random.randint(550, 950))
+
+
 def _click_turnstile_widget(page: Page, iframe_locator, visible_wait_ms: Optional[int] = None) -> tuple[bool, bool, str]:
     """Наводит реальную мышь на видимый чекбокс внутри Turnstile iframe и кликает.
 
     Возвращает (clicked, checkbox_visible, selector).
     """
     wait_ms = int(visible_wait_ms if visible_wait_ms is not None else getattr(config, "TURNSTILE_VISIBLE_WAIT_MS", 8000))
-    try:
-        iframe_locator.scroll_into_view_if_needed()
-    except Exception:
-        pass
+    _dismiss_page_overlays(page)
+    _scroll_turnstile_into_center(page, iframe_locator)
 
     frame = page.frame_locator(TURNSTILE_IFRAME_SELECTOR).first
     target = None
@@ -283,7 +328,8 @@ def _click_turnstile_widget(page: Page, iframe_locator, visible_wait_ms: Optiona
     if target is None:
         return False, False, ""
 
-    page.wait_for_timeout(600)
+    # Повторно центрируем после ожидания появления чекбокса и пересчитываем bounding_box с нуля
+    _scroll_turnstile_into_center(page, iframe_locator)
     try:
         box = target.bounding_box()
     except Exception:
@@ -313,11 +359,10 @@ def _click_turnstile_widget(page: Page, iframe_locator, visible_wait_ms: Optiona
 
 def _click_iframe_box(page: Page, iframe_locator) -> bool:
     """Человекоподобный клик мышью по области чекбокса (или центру) cross-origin iframe Turnstile."""
+    _dismiss_page_overlays(page)
+    _scroll_turnstile_into_center(page, iframe_locator)
     try:
-        iframe_locator.scroll_into_view_if_needed()
-    except Exception:
-        pass
-    try:
+        # Координаты обязательно читаем заново после завершения скролла
         box = iframe_locator.bounding_box()
     except Exception:
         box = None

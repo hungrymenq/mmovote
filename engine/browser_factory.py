@@ -87,7 +87,7 @@ def create_browser(
 
     playwright = sync_playwright().start()
 
-    args: list[str] = ["--no-first-run"]
+    args: list[str] = ["--no-first-run", "--disable-features=Translate"]
     if sys.platform.startswith("linux"):
         args.extend(["--disable-dev-shm-usage"])
         if hasattr(os, "geteuid") and os.geteuid() == 0:

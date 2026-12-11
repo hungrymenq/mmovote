@@ -1602,6 +1602,59 @@ class AuditFixesTest(IsolatedDBTestCase):
         self.assertGreaterEqual(cy, 229.5)
         self.assertLessEqual(cy, 235.5)
 
+    def test_turnstile_scroll_center_recomputes_box_and_dismisses_overlays(self):
+        from engine import vote_process
+        from engine.browser_factory import create_browser
+
+        # 1. Chrome args include Translate suppression flag
+        fake_ctx = MagicMock()
+        fake_browser = MagicMock()
+        fake_browser.new_context.return_value = fake_ctx
+        fake_pw = MagicMock()
+        fake_pw.chromium.launch.return_value = fake_browser
+        with patch("engine.browser_factory.sync_playwright") as mock_sp:
+            mock_sp.return_value.start.return_value = fake_pw
+            create_browser()
+        self.assertIn("--disable-features=Translate", fake_pw.chromium.launch.call_args.kwargs["args"])
+
+        # 2. _click_iframe_box dismisses visible overlay, scrolls iframe to center, waits 550-950ms,
+        #    and reads bounding_box AFTER scroll (clicking updated y=400 rather than pre-scroll y=1500)
+        events = []
+        overlay_btn = MagicMock()
+        overlay_btn.is_visible.return_value = True
+        overlay_btn.click.side_effect = lambda **kw: events.append("overlay_click")
+
+        overlay_loc = MagicMock()
+        overlay_loc.count.return_value = 1
+        overlay_loc.first = overlay_btn
+
+        iframe_loc = MagicMock()
+        iframe_loc.evaluate.side_effect = lambda script: events.append(("scroll_eval", script))
+
+        def post_scroll_box():
+            events.append("bounding_box")
+            return {"x": 20.0, "y": 400.0, "width": 300.0, "height": 65.0}
+
+        iframe_loc.bounding_box.side_effect = post_scroll_box
+
+        page = MagicMock()
+        page.wait_for_timeout.side_effect = lambda ms: events.append(("wait", ms))
+        page.locator.side_effect = lambda sel: (
+            overlay_loc if ".cookie-banner" in sel
+            else MagicMock(count=MagicMock(return_value=0))
+        )
+
+        self.assertTrue(vote_process._click_iframe_box(page, iframe_loc))
+        self.assertEqual(events[0], "overlay_click")
+        scroll_idx = next(i for i, e in enumerate(events) if isinstance(e, tuple) and e[0] == "scroll_eval")
+        self.assertIn("block: 'center'", events[scroll_idx][1])
+        self.assertEqual(events[scroll_idx + 1][0], "wait")
+        self.assertTrue(550 <= events[scroll_idx + 1][1] <= 950)
+        box_idx = events.index("bounding_box")
+        self.assertGreater(box_idx, scroll_idx + 1)
+        cx, cy = page.mouse.click.call_args.args
+        self.assertAlmostEqual(cy, 432.5, delta=3.5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
