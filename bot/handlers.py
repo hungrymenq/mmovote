@@ -1122,7 +1122,7 @@ async def handle_admin_user_vote_account_callback(client: Client, callback: Call
         voting_in_progress = True
         try:
             await run_batch(client, [acc], is_cancelled=lambda: voting_cancel_requested,
-                            initiator=callback.from_user.id)
+                            initiator=callback.from_user.id, manual=True)
         finally:
             voting_in_progress = False
             _release_file_vote_lock(file_lock)
@@ -3146,19 +3146,20 @@ async def run_voting_async(client: Client, chat_id: int, accounts: list, message
                 from services.proxy_pool import prepare_proxy_pool, safe_group_count
                 needed_groups = max(total + 15, 60)
                 safe_now = safe_group_count(config.PROXY_READY_MAX_AGE_MINUTES)
-                if safe_now < min(needed_groups, 15):
+                if safe_now < needed_groups:
                     await update_status(
                         client, chat_id, message_id,
-                        f"⏳ Ручной запуск\nПодготавливаю пул прокси для {total} акк. (готово: {safe_now})…",
+                        f"⏳ Ручной запуск\nПодготавливаю пул прокси для {total} акк. (готово: {safe_now}/{needed_groups})…",
                         running=True,
                     )
-                    prep_timeout = min(config.PROXY_PREPARE_TIMEOUT, 120)
+                    prep_timeout = config.PROXY_PREPARE_TIMEOUT
                     prep_res = await asyncio.to_thread(
                         prepare_proxy_pool,
                         total,
                         cancelled=lambda: voting_cancel_requested,
                         target_override=needed_groups,
                         timeout_override=prep_timeout,
+                        force_refresh=(safe_now < total),
                     )
                     set_setting("last_proxy_pool_prepare", get_now().isoformat())
                     logger.info(
@@ -3187,7 +3188,7 @@ async def _run_voting_impl(client: Client, chat_id: int, accounts: list, on_prog
     from services.batch_voting import run_batch
     voting_results = await run_batch(client, accounts,
                                      is_cancelled=lambda: voting_cancel_requested,
-                                     initiator=chat_id, on_progress=on_progress)
+                                     initiator=chat_id, on_progress=on_progress, manual=True)
     return voting_results
 
 async def stop_voting(client: Client, callback: CallbackQuery):

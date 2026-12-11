@@ -2238,6 +2238,86 @@ class AuditFixesTest(IsolatedDBTestCase):
         finally:
             handlers.voting_in_progress = orig_in_progress
 
+    def test_manual_voting_prepares_pool_ignores_prior_quarantine_and_keeps_searching(self):
+        import asyncio
+        from bot import handlers
+        from db.models import add_account, add_user, get_now
+        from db.runtime import claim_task, finish_task
+        from engine.voter import VoteEngine
+        from services.batch_voting import run_batch
+
+        add_user(9106, "cu6", is_admin=True)
+        a1 = add_account("man1@example.com", "secret123", "Man1", owner_tg_id=9106)
+        today = get_now().date().isoformat()
+        t = claim_task(f"vote:{a1}:{config.SERVER_ID}:{today}", "vote", a1, {})
+        for _ in range(config.MAX_DAILY_FAIL_ATTEMPTS):
+            finish_task(t["id"], "failed", "earlier error")
+
+        # 1. run_voting_async triggers prepare_proxy_pool even if safe_group_count == 20 (when needed_groups == 60)
+        prep_calls = []
+        run_impl_kwargs = []
+
+        async def fake_ok(*args, **kwargs):
+            return True
+
+        def fake_prep(required, **kwargs):
+            prep_calls.append((required, kwargs))
+            return {"checked": 10, "safe": 60, "target": kwargs.get("target_override")}
+
+        async def fake_run_batch(client, accs, **kwargs):
+            run_impl_kwargs.append(kwargs)
+            return [{"success": True, "already_voted": False} for _ in accs]
+
+        fake_accs = [{"id": i, "email": f"m{i}@example.com", "server_id": config.SERVER_ID} for i in range(1, 46)]
+        with patch("bot.manual_vote_status.update_status", side_effect=fake_ok), \
+             patch("bot.manual_vote_status.finish_status", side_effect=fake_ok), \
+             patch("services.proxy_pool.safe_group_count", return_value=20), \
+             patch("services.proxy_pool.prepare_proxy_pool", side_effect=fake_prep), \
+             patch("services.batch_voting.run_batch", side_effect=fake_run_batch):
+            asyncio.run(handlers.run_voting_async(MagicMock(), 999, fake_accs, 555, get_now().date()))
+
+        self.assertEqual(len(prep_calls), 1)
+        self.assertEqual(prep_calls[0][1]["timeout_override"], config.PROXY_PREPARE_TIMEOUT)
+        self.assertTrue(prep_calls[0][1]["force_refresh"])
+        self.assertTrue(run_impl_kwargs[0].get("manual"))
+
+        # 2. run_batch(manual=True) ignores prior daily quarantine, passes proxy_wait_timeout=0 & force_proxy_wait=True,
+        #    and retries past 3 deferred rounds until success
+        calls = []
+        def fake_run_vote(account, is_cancelled=None, proxy_wait_timeout=None, force_proxy_wait=False):
+            calls.append((proxy_wait_timeout, force_proxy_wait))
+            if len(calls) <= 4:
+                return {"success": False, "deferred": True, "error": "нет доступных рабочих прокси", "task_state": "deferred"}
+            return {"success": True, "already_voted": False}
+
+        with patch("services.batch_voting.run_vote", side_effect=fake_run_vote):
+            res = asyncio.run(run_batch(None, [{"id": a1, "email": "man1@example.com", "server_id": config.SERVER_ID}], manual=True))
+
+        self.assertEqual(len(calls), 5)
+        self.assertTrue(all(pt == 0 and fw is True for pt, fw in calls))
+        self.assertTrue(res[0]["success"])
+
+        # 3. _acquire_vote_proxy(wait_timeout=0, force_wait=True) searches & force-refreshes even if WAIT_FOR_PROXY_UNTIL_FOUND=False
+        orig_wait = config.WAIT_FOR_PROXY_UNTIL_FOUND
+        orig_pause = config.PROXY_RETRY_PAUSE_SECONDS
+        config.WAIT_FOR_PROXY_UNTIL_FOUND = False
+        config.PROXY_RETRY_PAUSE_SECONDS = 1
+        try:
+            eng = VoteEngine()
+            eng.current_email = "man1@example.com"
+            seen_refresh = []
+            def fake_resolve(*args, **kwargs):
+                seen_refresh.append(kwargs.get("force_refresh", False))
+                return "http://93.184.216.99:8080" if len(seen_refresh) >= 2 else None
+            with patch("engine.voter.resolve_and_verify_proxy", side_effect=fake_resolve), \
+                 patch("engine.voter.time.sleep"):
+                chosen = eng._acquire_vote_proxy(wait_timeout=0, force_wait=True)
+            self.assertEqual(chosen, "http://93.184.216.99:8080")
+            self.assertEqual(seen_refresh, [False, True])
+        finally:
+            config.WAIT_FOR_PROXY_UNTIL_FOUND = orig_wait
+            config.PROXY_RETRY_PAUSE_SECONDS = orig_pause
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

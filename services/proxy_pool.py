@@ -38,7 +38,7 @@ def safe_group_count(max_age_minutes=None):
            now_iso, int(config.PROXY_STRICT_SUBNET_24))).fetchone()[0]
 
 
-def prepare_proxy_pool(required, *, cancelled=None, target_override=None, timeout_override=None):
+def prepare_proxy_pool(required, *, cancelled=None, target_override=None, timeout_override=None, force_refresh=False):
     from db.models import close_db, get_db, get_now, update_proxy_status, record_proxy_exit_ip, get_setting, set_setting
     from utils.proxy import check_proxy, scrape_github_lists, scrape_geonode_proxies, parse_proxy
 
@@ -62,12 +62,12 @@ def prepare_proxy_pool(required, *, cancelled=None, target_override=None, timeou
         last_refresh = get_setting('last_proxy_sources_refresh')
         try:
             since_refresh = get_now() - datetime.fromisoformat(last_refresh) if last_refresh else timedelta(days=1)
-            refresh_due = since_refresh >= timedelta(minutes=15)
+            refresh_due = since_refresh >= timedelta(minutes=1 if force_refresh else 15)
         except ValueError:
             since_refresh = timedelta(days=1)
             refresh_due = True
         untested_count = conn.execute("SELECT COUNT(*) FROM proxies WHERE status='untested'").fetchone()[0]
-        if untested_count == 0 and safe < min(target, 5) and since_refresh >= timedelta(minutes=2):
+        if untested_count == 0 and safe < min(target, 5) and since_refresh >= timedelta(minutes=1 if force_refresh else 2):
             refresh_due = True
 
         if refresh_due:
@@ -131,7 +131,8 @@ def prepare_proxy_pool(required, *, cancelled=None, target_override=None, timeou
             """, (fresh_since, now_iso, now_iso)).fetchall()
             candidates = [r for r in candidates if r['id'] not in seen_ids]
             if not candidates and safe < target:
-                retry_stale_before = (get_now() - timedelta(minutes=5)).isoformat()
+                stale_delta = timedelta(seconds=30) if force_refresh else timedelta(minutes=5)
+                retry_stale_before = (get_now() - stale_delta).isoformat()
                 candidates = conn.execute("""
                     SELECT id,proxy FROM proxies
                     WHERE status='failed'

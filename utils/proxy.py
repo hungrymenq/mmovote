@@ -725,7 +725,8 @@ def get_proxy_formats_help() -> str:
 @bounded_proxy_search
 def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True,
                              claim_for_vote: bool = False,
-                             save_to_pool: bool = True) -> Optional[str]:
+                             save_to_pool: bool = True,
+                             force_refresh: bool = False) -> Optional[str]:
     """
     Resolve a working HTTP/HTTPS proxy for an action.
     Tries the requested_proxy first (if provided).
@@ -755,6 +756,7 @@ def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True
                     cancelled=cancelled_fn,
                     target_override=target_override,
                     timeout_override=35,
+                    force_refresh=force_refresh,
                 )
             budget_obj.ensure_tail(min_checks=4, min_seconds=15.0)
         else:
@@ -762,6 +764,7 @@ def resolve_and_verify_proxy(requested_proxy: str = "", force_check: bool = True
                 required,
                 target_override=target_override,
                 timeout_override=35,
+                force_refresh=force_refresh,
             )
 
     for attempt in range(8):

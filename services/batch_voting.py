@@ -17,6 +17,7 @@ async def run_batch(
     proxy_wait_timeout=None,
     max_fail_attempts=None,
     max_deferred_rounds=3,
+    manual=False,
 ):
     if not accounts:
         return []
@@ -24,12 +25,14 @@ async def run_batch(
     effective_proxy_timeout = (
         proxy_wait_timeout
         if proxy_wait_timeout is not None
-        else int(getattr(config, 'PROXY_WAIT_TIMEOUT_SECONDS', 120))
+        else (0 if manual else int(getattr(config, 'PROXY_WAIT_TIMEOUT_SECONDS', 120)))
     )
+    effective_deferred_rounds = None if manual and max_deferred_rounds == 3 else max_deferred_rounds
     carousel = VoteCarousel(
         accounts,
         max_fail_attempts=max_fail_attempts,
-        max_deferred_rounds=max_deferred_rounds,
+        max_deferred_rounds=effective_deferred_rounds,
+        ignore_existing_quarantine=manual,
     )
     if not carousel.has_pending():
         if on_progress:
@@ -70,7 +73,12 @@ async def run_batch(
                 in_flight.add(account['id'])
 
             try:
-                result = await asyncio.to_thread(run_vote, account, is_cancelled, effective_proxy_timeout)
+                if manual:
+                    result = await asyncio.to_thread(
+                        run_vote, account, is_cancelled, effective_proxy_timeout, True
+                    )
+                else:
+                    result = await asyncio.to_thread(run_vote, account, is_cancelled, effective_proxy_timeout)
             except asyncio.CancelledError:
                 async with cond:
                     in_flight.discard(account['id'])

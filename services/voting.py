@@ -8,7 +8,7 @@ logger = logging.getLogger('mmovote.voting')
 class VoteCarousel:
     """Приоритетная карусель попыток голосования с суточным карантином по реальным ошибкам."""
 
-    def __init__(self, accounts, *, max_fail_attempts=None, max_deferred_rounds=3):
+    def __init__(self, accounts, *, max_fail_attempts=None, max_deferred_rounds=3, ignore_existing_quarantine=False):
         import config
         from db.models import get_db, get_now
 
@@ -16,7 +16,7 @@ class VoteCarousel:
             max_fail_attempts if max_fail_attempts is not None
             else getattr(config, 'MAX_DAILY_FAIL_ATTEMPTS', 20)
         )
-        self.max_deferred_rounds = max(1, int(max_deferred_rounds))
+        self.max_deferred_rounds = None if max_deferred_rounds is None else max(1, int(max_deferred_rounds))
         self.accounts_order = []
         self._accounts = {}
         self.done_set = set()
@@ -31,7 +31,7 @@ class VoteCarousel:
 
         day = get_now().date().isoformat()
         conn = get_db()
-        day_tasks = {
+        day_tasks = {} if ignore_existing_quarantine else {
             r['task_key']: r
             for r in conn.execute(
                 "SELECT task_key,state,fail_attempts FROM task_queue WHERE kind='vote' AND substr(task_key,-10)=?",
@@ -105,7 +105,7 @@ class VoteCarousel:
             or result.get('error') == 'нет доступных рабочих прокси'
         ):
             self.deferred_counts[acc_id] += 1
-            if self.deferred_counts[acc_id] < self.max_deferred_rounds:
+            if self.max_deferred_rounds is None or self.deferred_counts[acc_id] < self.max_deferred_rounds:
                 self._push(acc_id)
                 return 'requeued_deferred'
             self.deferred_exhausted_set.add(acc_id)
@@ -136,7 +136,7 @@ class VoteCarousel:
         ]
 
 
-def run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
+def run_vote(account, is_cancelled=None, proxy_wait_timeout=None, force_proxy_wait=False):
     from db.models import get_db, get_now, get_account, save_vote_result, vote_block_reason, account_vote_unavailable
     from db.runtime import claim_task, begin_send, finish_task
     from engine.voter import VoteEngine
@@ -194,6 +194,8 @@ def run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
             )
             if proxy_wait_timeout is not None:
                 run_kwargs['proxy_wait_timeout'] = proxy_wait_timeout
+            if force_proxy_wait:
+                run_kwargs['force_proxy_wait'] = True
             result = engine.run_account(**run_kwargs)
     except Exception as error:
         state = conn.execute('SELECT state FROM task_queue WHERE id=?', (task['id'],)).fetchone()['state']

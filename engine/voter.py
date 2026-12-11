@@ -751,13 +751,13 @@ class VoteEngine:
         self._unregister_owned_processes()
         self._cleanup_extension_dir()
 
-    def _acquire_vote_proxy(self, is_cancelled=None, wait_timeout=None) -> str:
-        """Ищет рабочий прокси для аккаунта с ограничением времени ожидания."""
+    def _acquire_vote_proxy(self, is_cancelled=None, wait_timeout=None, force_wait=False) -> str:
+        """Ищет рабочий прокси для аккаунта (в ручном запуске — с активным обновлением пула без откладывания)."""
         round_num = 1
-        max_rounds = config.PROXY_WAIT_MAX_ROUNDS
+        max_rounds = 0 if force_wait else config.PROXY_WAIT_MAX_ROUNDS
         effective_timeout = (
             wait_timeout if wait_timeout is not None
-            else getattr(config, "PROXY_WAIT_TIMEOUT_SECONDS", 120)
+            else (0 if force_wait else getattr(config, "PROXY_WAIT_TIMEOUT_SECONDS", 120))
         )
         deadline = (
             time.monotonic() + float(effective_timeout)
@@ -782,13 +782,18 @@ class VoteEngine:
                 budget_seconds = max(1.0, min(float(config.PROXY_SEARCH_TIMEOUT), remaining))
 
             with proxy_budget_scope(ProxyBudget(seconds=budget_seconds, cancelled=is_cancelled)):
-                found = resolve_and_verify_proxy("", force_check=True, claim_for_vote=True)
+                if force_wait:
+                    found = resolve_and_verify_proxy(
+                        "", force_check=True, claim_for_vote=True, force_refresh=(round_num >= 2)
+                    )
+                else:
+                    found = resolve_and_verify_proxy("", force_check=True, claim_for_vote=True)
             if found:
                 return found
 
             if is_cancelled and is_cancelled():
                 return ""
-            if not config.WAIT_FOR_PROXY_UNTIL_FOUND:
+            if not force_wait and not config.WAIT_FOR_PROXY_UNTIL_FOUND:
                 return ""
             if max_rounds > 0 and round_num >= max_rounds:
                 return ""
@@ -826,7 +831,8 @@ class VoteEngine:
     def run_account(self, email: str, password: str, nickname: str,
                     proxy: str = "", take_screenshot: bool = False,
                     force_proxy_check: bool = True, is_cancelled=None,
-                    server_id: str = "", proxy_wait_timeout=None) -> dict:
+                    server_id: str = "", proxy_wait_timeout=None,
+                    force_proxy_wait: bool = False) -> dict:
         self._submit_started = False
         self._voting_proxy = ''
         max_attempts = 3 if config.USE_PROXY else 1
@@ -926,11 +932,13 @@ class VoteEngine:
 
                     # 2. Если у аккаунта нет прокси, старый не работает или не прошёл MMOTOP — берём (и при необходимости ждём пополнение) из пула
                     if not resolved_proxy:
-                        if proxy_wait_timeout is not None:
-                            resolved_proxy = self._acquire_vote_proxy(
-                                is_cancelled=is_cancelled,
-                                wait_timeout=proxy_wait_timeout,
-                            )
+                        if proxy_wait_timeout is not None or force_proxy_wait:
+                            acquire_kwargs = {"is_cancelled": is_cancelled}
+                            if proxy_wait_timeout is not None:
+                                acquire_kwargs["wait_timeout"] = proxy_wait_timeout
+                            if force_proxy_wait:
+                                acquire_kwargs["force_wait"] = True
+                            resolved_proxy = self._acquire_vote_proxy(**acquire_kwargs)
                         else:
                             resolved_proxy = self._acquire_vote_proxy(is_cancelled=is_cancelled)
                         if not resolved_proxy:
