@@ -1655,6 +1655,353 @@ class AuditFixesTest(IsolatedDBTestCase):
         cx, cy = page.mouse.click.call_args.args
         self.assertAlmostEqual(cy, 432.5, delta=3.5)
 
+    def test_vote_report_75_historical_30_deleted_continuous_numbering_across_pages(self):
+        from bot import vote_reports
+        from db.models import add_account, add_user, delete_account, get_db, get_now
+
+        admin_id = 900101
+        add_user(admin_id, "admin1")
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = [admin_id]
+        vote_reports._locks.clear()
+        vote_reports._updated.clear()
+        try:
+            created_ids = []
+            for i in range(1, 76):
+                acc_id = add_account(f"u{i}@example.com", "secret123", f"Char{i:02d}", owner_tg_id=admin_id)
+                created_ids.append(acc_id)
+            self.assertEqual(created_ids[-1], 75)
+
+            # Soft-delete 30 accounts (scattered IDs so remaining 45 have sparse SQLite IDs up to 75)
+            deleted_ids = created_ids[:15] + created_ids[20:30] + created_ids[69:74]
+            self.assertEqual(len(deleted_ids), 30)
+            for acc_id in deleted_ids:
+                delete_account(acc_id)
+
+            day = get_now().date().isoformat()
+            items = vote_reports.report_rows(admin_id, day)
+            self.assertEqual(len(items), 45)
+            self.assertEqual(items[-1]["id"], 75)
+            self.assertEqual(len({item["id"] for item in items}), 45)
+
+            # Verify continuous 1..45 numbering across all pages and matching header/footer totals
+            all_lines = []
+            expected_ranges = [(0, 1, 18), (1, 19, 36), (2, 37, 45)]
+            for page_idx, start_num, end_num in expected_ranges:
+                text, _kb, actual_page = vote_reports.render_report(items, day, page=page_idx, admin=True)
+                self.assertEqual(actual_page, page_idx)
+                self.assertIn("аккаунтов: 45", text)
+                self.assertIn(f"Аккаунтов: 45 · страница {page_idx + 1}/3", text)
+                numbered_lines = [ln for ln in text.splitlines() if ln and ln[0].isdigit() and ". " in ln]
+                all_lines.extend(numbered_lines)
+                self.assertEqual(len(numbered_lines), end_num - start_num + 1)
+                self.assertTrue(numbered_lines[0].startswith(f"{start_num}. "))
+                self.assertTrue(numbered_lines[-1].startswith(f"{end_num}. "))
+
+            self.assertEqual([int(ln.split(".", 1)[0]) for ln in all_lines], list(range(1, 46)))
+            self.assertNotIn("75. ", "\n".join(all_lines))
+
+            # Archived accounts are also excluded cleanly
+            get_db().execute("UPDATE accounts SET status='archived' WHERE id=?", (items[0]["id"],))
+            get_db().commit()
+            items_after_archive = vote_reports.report_rows(admin_id, day)
+            self.assertEqual(len(items_after_archive), 44)
+        finally:
+            config.ADMIN_IDS = orig_admins
+            vote_reports._locks.clear()
+            vote_reports._updated.clear()
+
+    def test_vote_report_edit_account_does_not_duplicate(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from bot import handlers, vote_reports
+        from db.models import add_account, add_user, get_now
+
+        admin_id = 900102
+        add_user(admin_id, "admin2")
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = [admin_id]
+        try:
+            add_account("edit@example.com", "secret123", "OldNick", owner_tg_id=admin_id)
+            msg = MagicMock()
+            msg.reply = AsyncMock()
+            asyncio.run(handlers.handle_edit_account_by_number(MagicMock(), msg, ["1", "2", "NewNick"]))
+
+            day = get_now().date().isoformat()
+            items = vote_reports.report_rows(admin_id, day)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0]["nickname"], "NewNick")
+            text, _kb, _page = vote_reports.render_report(items, day, page=0, admin=True)
+            self.assertIn("1. NewNick", text)
+            self.assertNotIn("OldNick", text)
+            self.assertIn("Аккаунтов: 1 · страница 1/1", text)
+        finally:
+            config.ADMIN_IDS = orig_admins
+
+    def test_vote_report_delete_updates_report_and_adjusts_page(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from bot import vote_reports
+        from db.models import add_account, add_user, delete_account, get_db, get_now
+
+        admin_id = 900103
+        add_user(admin_id, "admin3")
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = [admin_id]
+        vote_reports._locks.clear()
+        vote_reports._updated.clear()
+        try:
+            acc_ids = [
+                add_account(f"d{i}@example.com", "secret123", f"DelChar{i:02d}", owner_tg_id=admin_id)
+                for i in range(1, 21)
+            ]
+            day = get_now().date().isoformat()
+
+            fake_client = MagicMock()
+            fake_client.send_message = AsyncMock(return_value=MagicMock(id=501))
+            fake_client.edit_message_text = AsyncMock()
+
+            # Admin opens page 2 (index 1: items 19..20 of 20)
+            ok = asyncio.run(vote_reports.refresh_report(fake_client, admin_id, day, force=True, page=1))
+            self.assertTrue(ok)
+            sent_text = fake_client.send_message.call_args.args[1]
+            self.assertIn("Аккаунтов: 20 · страница 2/2", sent_text)
+            self.assertIn("19. DelChar19", sent_text)
+
+            # Delete 3 accounts -> 17 remain -> total pages drops from 2 to 1; refresh auto-clamps to page 0 (1/1)
+            for aid in acc_ids[:3]:
+                delete_account(aid)
+
+            ok = asyncio.run(vote_reports.refresh_report(fake_client, admin_id, day, force=True))
+            self.assertTrue(ok)
+            fake_client.edit_message_text.assert_awaited_once()
+            edited_text = fake_client.edit_message_text.call_args.args[2]
+            self.assertIn("аккаунтов: 17", edited_text)
+            self.assertIn("Аккаунтов: 17 · страница 1/1", edited_text)
+            self.assertIn("1. DelChar04", edited_text)
+            self.assertIn("17. DelChar20", edited_text)
+            self.assertNotIn("DelChar01", edited_text)
+            saved = get_db().execute(
+                "SELECT page FROM report_messages WHERE chat_id=? AND report_day=?",
+                (admin_id, day),
+            ).fetchone()
+            self.assertEqual(saved["page"], 0)
+        finally:
+            config.ADMIN_IDS = orig_admins
+            vote_reports._locks.clear()
+            vote_reports._updated.clear()
+
+    def test_vote_report_non_admin_blocked_and_personal_notices_preserved(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from bot import operations, vote_reports
+        from db.models import add_account, add_user, get_db, get_now
+
+        admin_id = 900104
+        user_id = 777001
+        other_id = 777002
+        add_user(admin_id, "admin4")
+        add_user(user_id, "user1")
+        add_user(other_id, "user2")
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = [admin_id]
+        vote_reports._locks.clear()
+        vote_reports._updated.clear()
+        try:
+            a1 = add_account("u1_a@example.com", "secret123", "User1A", owner_tg_id=user_id)
+            a2 = add_account("u1_b@example.com", "secret123", "User1B", owner_tg_id=user_id)
+            _other = add_account("u2_a@example.com", "secret123", "SecretOtherChar", owner_tg_id=other_id)
+            day = get_now().date().isoformat()
+            conn = get_db()
+            now_iso = get_now().isoformat()
+            conn.execute(
+                "INSERT INTO votes(account_id, server_id, nickname, voted_at, status) VALUES (?,?,?,?,?)",
+                (a1, config.SERVER_ID, "User1A", now_iso, "confirmed"),
+            )
+            conn.execute(
+                "INSERT INTO votes(account_id, server_id, nickname, voted_at, status) VALUES (?,?,?,?,?)",
+                (a2, config.SERVER_ID, "User1B", now_iso, "attempted"),
+            )
+            conn.commit()
+
+            fake_client = MagicMock()
+            fake_client.send_message = AsyncMock(return_value=MagicMock(id=701))
+            fake_client.edit_message_text = AsyncMock()
+
+            # 1. Forged pagination callback by regular user is denied server-side
+            cb_report = MagicMock()
+            cb_report.data = f"vote_report:{day}:0"
+            cb_report.from_user = MagicMock(id=user_id)
+            cb_report.message = MagicMock(chat=MagicMock(id=user_id))
+            cb_report.answer = AsyncMock()
+            asyncio.run(vote_reports.handle_report_callback(fake_client, cb_report))
+            cb_report.answer.assert_awaited_once()
+            self.assertTrue(cb_report.answer.call_args.kwargs.get("show_alert"))
+            fake_client.send_message.assert_not_called()
+
+            # 2. Forged operations_report callback by regular user is denied
+            cb_ops = MagicMock()
+            cb_ops.data = "operations_report"
+            cb_ops.from_user = MagicMock(id=user_id)
+            cb_ops.answer = AsyncMock()
+            asyncio.run(operations.operations_callback(fake_client, cb_ops))
+            self.assertTrue(cb_ops.answer.call_args.kwargs.get("show_alert"))
+            fake_client.send_message.assert_not_called()
+
+            # 3. Direct refresh_report for non-admin refuses cleanly
+            self.assertFalse(asyncio.run(vote_reports.refresh_report(fake_client, user_id, day, force=True)))
+            fake_client.send_message.assert_not_called()
+
+            # 4. publish_vote_updates sends general report ONLY to admin, and personal own-account notices ONLY to user
+            user_rows = vote_reports.report_rows(user_id, day)
+            self.assertEqual([r["email"] for r in user_rows], ["u1_a@example.com", "u1_b@example.com"])
+
+            asyncio.run(vote_reports.publish_vote_updates(fake_client, [{"owner_tg_id": user_id}, {"owner_tg_id": other_id}], force=True, day=day))
+            admin_msgs = [c.args[1] for c in fake_client.send_message.call_args_list if c.args[0] == admin_id]
+            user_msgs = [c.args[1] for c in fake_client.send_message.call_args_list if c.args[0] == user_id]
+            self.assertEqual(len(admin_msgs), 1)
+            self.assertIn("Голосование — общий список", admin_msgs[0])
+            self.assertEqual(len(user_msgs), 2)
+            self.assertTrue(all("Голосование — общий список" not in m for m in user_msgs))
+            self.assertTrue(any("User1A" in m for m in user_msgs))
+            self.assertTrue(any("User1B" in m for m in user_msgs))
+            self.assertTrue(all("SecretOtherChar" not in m for m in user_msgs))
+        finally:
+            config.ADMIN_IDS = orig_admins
+            vote_reports._locks.clear()
+            vote_reports._updated.clear()
+
+    def test_vote_report_admin_open_refresh_and_paginate(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from bot import operations, vote_reports
+        from db.models import add_account, add_user, get_now
+
+        admin_id = 900105
+        add_user(admin_id, "admin5", is_admin=True)
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = []  # Admin granted strictly via DB users.is_admin=1
+        vote_reports._locks.clear()
+        vote_reports._updated.clear()
+        try:
+            for i in range(1, 46):
+                add_account(f"adm{i}@example.com", "secret123", f"AdmChar{i:02d}", owner_tg_id=admin_id)
+            day = get_now().date().isoformat()
+
+            fake_client = MagicMock()
+            fake_client.send_message = AsyncMock(return_value=MagicMock(id=801))
+            fake_client.edit_message_text = AsyncMock()
+
+            cb_open = MagicMock()
+            cb_open.data = "operations_report"
+            cb_open.from_user = MagicMock(id=admin_id)
+            cb_open.answer = AsyncMock()
+            asyncio.run(operations.operations_callback(fake_client, cb_open))
+            fake_client.send_message.assert_awaited_once()
+            self.assertIn("страница 1/3", fake_client.send_message.call_args.args[1])
+
+            cb_page2 = MagicMock()
+            cb_page2.data = f"vote_report:{day}:2"
+            cb_page2.from_user = MagicMock(id=admin_id)
+            cb_page2.message = MagicMock(chat=MagicMock(id=admin_id))
+            cb_page2.answer = AsyncMock()
+            asyncio.run(vote_reports.handle_report_callback(fake_client, cb_page2))
+            page2_text = fake_client.edit_message_text.call_args.args[2]
+            self.assertIn("страница 3/3", page2_text)
+            self.assertIn("37. AdmChar37", page2_text)
+            self.assertIn("45. AdmChar45", page2_text)
+
+            # Refresh on page 2 works smoothly
+            cb_refresh = MagicMock()
+            cb_refresh.data = f"vote_report:{day}:2"
+            cb_refresh.from_user = MagicMock(id=admin_id)
+            cb_refresh.message = MagicMock(chat=MagicMock(id=admin_id))
+            cb_refresh.answer = AsyncMock()
+            asyncio.run(vote_reports.handle_report_callback(fake_client, cb_refresh))
+            self.assertEqual(fake_client.edit_message_text.await_count, 2)
+        finally:
+            config.ADMIN_IDS = orig_admins
+            vote_reports._locks.clear()
+            vote_reports._updated.clear()
+
+    def test_vote_report_preserves_historical_data_and_sqlite_sequence(self):
+        from bot import vote_reports
+        from db.models import add_account, add_user, delete_account, get_db, get_now
+
+        admin_id = 900106
+        add_user(admin_id, "admin6")
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = [admin_id]
+        try:
+            ids = [
+                add_account(f"hist{i}@example.com", "secret123", f"Hist{i:02d}", owner_tg_id=admin_id)
+                for i in range(1, 76)
+            ]
+            conn = get_db()
+            day = get_now().date().isoformat()
+            now_iso = get_now().isoformat()
+            for aid in ids:
+                conn.execute(
+                    "INSERT INTO votes(account_id, server_id, nickname, voted_at, status) VALUES (?,?,?,?,?)",
+                    (aid, config.SERVER_ID, f"Hist{aid:02d}", now_iso, "confirmed"),
+                )
+                conn.execute(
+                    "INSERT INTO vote_confirmations(account_id, server_id, vote_day, vote_id, confirmed_at) VALUES (?,?,?,?,?)",
+                    (aid, config.SERVER_ID, day, aid, now_iso),
+                )
+            conn.commit()
+
+            for aid in ids[:30]:
+                delete_account(aid)
+
+            items = vote_reports.report_rows(admin_id, day)
+            text, _kb, _page = vote_reports.render_report(items, day, page=0, admin=True)
+            self.assertEqual(len(items), 45)
+            self.assertIn("1. Hist31", text)
+
+            # Historical records, remaining DB IDs (31..75), and AUTOINCREMENT sequence must remain untouched
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM votes").fetchone()[0], 75)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM vote_confirmations").fetchone()[0], 75)
+            self.assertEqual([item["id"] for item in items], list(range(31, 76)))
+            seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name='accounts'").fetchone()["seq"]
+            self.assertGreaterEqual(seq, 75)
+        finally:
+            config.ADMIN_IDS = orig_admins
+
+    def test_show_admin_accounts_sequential_and_banned_admin_blocked(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+        from bot import handlers, vote_reports
+        from db.models import add_account, add_user, delete_account, get_db, get_now, is_admin
+
+        banned_admin = 900107
+        add_user(banned_admin, "banned_adm", is_admin=True)
+        get_db().execute("UPDATE users SET status='banned' WHERE tg_id=?", (banned_admin,))
+        get_db().commit()
+
+        orig_admins = list(config.ADMIN_IDS)
+        config.ADMIN_IDS = []
+        try:
+            self.assertFalse(is_admin(banned_admin))
+            self.assertFalse(asyncio.run(handlers.is_admin_user(banned_admin)))
+
+            a1 = add_account("sa1@example.com", "secret123", "FirstDel", owner_tg_id=banned_admin)
+            add_account("sa2@example.com", "secret123", "SecondAct", owner_tg_id=banned_admin)
+            delete_account(a1)
+
+            cb = MagicMock()
+            cb.data = "admin_accounts"
+            cb.message = MagicMock()
+            cb.message.edit_text = AsyncMock()
+            cb.answer = AsyncMock()
+            asyncio.run(handlers.show_admin_accounts(MagicMock(), cb))
+            shown_text = cb.message.edit_text.call_args.args[0]
+            self.assertIn("**№1**", shown_text)
+            self.assertNotIn("**№2**", shown_text)
+            self.assertFalse(vote_reports._is_report_admin(banned_admin))
+        finally:
+            config.ADMIN_IDS = orig_admins
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

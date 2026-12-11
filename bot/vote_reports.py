@@ -79,13 +79,22 @@ def _row_caption(item, day):
     return html.escape(' · '.join(parts))
 
 
+def _is_report_admin(user_id) -> bool:
+    """Проверить права администратора на серверной стороне."""
+    if user_id is None:
+        return False
+    from config import ADMIN_IDS
+    from db.models import is_admin
+    return user_id in ADMIN_IDS or is_admin(user_id)
+
+
 def report_rows(chat_id, day):
-    """Администратор видит все аккаунты, пользователь — только свои."""
-    from db.models import get_db, get_now, get_setting, is_admin
+    """Администратор видит все актуальные аккаунты цикла, пользователь — только свои."""
+    from db.models import get_db, get_now, get_setting
     from config import ADMIN_IDS, SERVER_ID
     from services.vote_timing import history_check_time, next_history_slot, next_vote_slot
     conn = get_db()
-    admin = chat_id in ADMIN_IDS or is_admin(chat_id)
+    admin = _is_report_admin(chat_id)
     now = get_now()
     is_today = day == now.date().isoformat()
     daily_time = get_setting('daily_vote_time', '01:00')
@@ -93,7 +102,8 @@ def report_rows(chat_id, day):
     args = [] if admin else [chat_id]
     accounts = conn.execute(
         "SELECT a.id,a.email,a.nickname,a.server_id,a.owner_tg_id,a.status AS account_status,a.next_vote_allowed "
-        "FROM accounts a WHERE a.deleted_at IS NULL AND a.status<>'deleted'" + clause + " ORDER BY a.id",
+        "FROM accounts a WHERE a.deleted_at IS NULL "
+        "AND LOWER(COALESCE(a.status,'')) NOT IN ('deleted','archived','archive')" + clause + " ORDER BY a.id",
         args,
     ).fetchall()
     if not accounts:
@@ -126,7 +136,11 @@ def report_rows(chat_id, day):
     }
 
     result = []
+    seen_ids = set()
     for a in accounts:
+        if a['id'] in seen_ids:
+            continue
+        seen_ids.add(a['id'])
         account = dict(a)
         server = a['server_id'] or SERVER_ID
         confirmed = confirmations.get((a['id'], server))
@@ -189,7 +203,7 @@ def render_report(items, day, page=0, admin=True, health=None):
     page = max(0, min(int(page), pages - 1))
     counts = {status: sum(item['status'] == status for item in items) for status in LABELS}
     title = 'Голосование — общий список' if admin else 'Голосование — мои аккаунты'
-    lines = [f'📋 {title}', f'📅 {day} · время МСК', '',
+    lines = [f'📋 {title}', f'📅 {day} · время МСК · аккаунтов: {len(items)}', '',
              f"✅ Подтверждено: {counts['confirmed']} · ⏳ Ожидают: {sum(counts[s] for s in WAITING_STATUSES)}",
              f"ℹ️ Уже голосовали: {counts['already_voted']} · ❌ Ошибок: {sum(counts[s] for s in ERROR_STATUSES)}", '']
     if counts['deferred']:
@@ -197,9 +211,10 @@ def render_report(items, day, page=0, admin=True, health=None):
         pool = (health or {}).get('proxy_pool') or {}
         if pool:
             lines.extend([f"Пул на {html.escape(pool.get('at','')[11:16])} МСК: {pool.get('safe',0)} доступных групп IP, нужно {pool.get('target',0)}.", ''])
-    for item in items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE]:
+    start = page * PAGE_SIZE + 1
+    for idx, item in enumerate(items[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], start=start):
         label = html.escape((item.get('nickname') or item['email'])[:48])
-        lines.append(f"{item['id']}. {label} — {_row_caption(item, day)}")
+        lines.append(f"{idx}. {label} — {_row_caption(item, day)}")
     if not items:
         lines.append('Аккаунтов пока нет.')
     from db.models import get_now
@@ -219,24 +234,27 @@ def render_report(items, day, page=0, admin=True, health=None):
 
 
 async def refresh_report(client, chat_id, day=None, force=False, page=None):
-    from db.models import get_db, get_now, is_admin
-    from config import ADMIN_IDS
+    from db.models import get_db, get_now
+    if not _is_report_admin(chat_id):
+        conn = get_db()
+        conn.execute('DELETE FROM report_messages WHERE chat_id=?', (chat_id,))
+        conn.commit()
+        return False
     day = day or get_now().date().isoformat()
     key = (chat_id, day)
     lock = _locks.setdefault(key, asyncio.Lock())
     async with lock:
         if not force and time.monotonic() - _updated.get(key, 0) < 2:
-            return
+            return True
         conn = get_db()
         stored = conn.execute('SELECT * FROM report_messages WHERE chat_id=? AND report_day=?', key).fetchone()
         selected_page = page if page is not None else (stored['page'] if stored else 0)
-        admin = chat_id in ADMIN_IDS or is_admin(chat_id)
         from services.health import verification_health
         text, keyboard, selected_page = render_report(report_rows(chat_id, day), day, selected_page,
-                                                      admin, verification_health(day) if admin else None)
-        if stored and stored['last_text'] == text and page is None:
+                                                      True, verification_health(day))
+        if stored and stored['last_text'] == text and stored['page'] == selected_page and page is None:
             _updated[key] = time.monotonic()
-            return
+            return True
         message_id = stored['message_id'] if stored else None
         try:
             if message_id:
@@ -253,10 +271,10 @@ async def refresh_report(client, chat_id, day=None, force=False, page=None):
             # Следующее событие снова обновит список; новые сообщения не создаём.
             logger.warning('Telegram ограничил обновление отчёта на %s секунд', error.value)
             _updated[key] = time.monotonic() + min(error.value, 60)
-            return
+            return False
         except Exception:
             logger.exception('Не удалось обновить общий отчёт')
-            return
+            return False
         conn.execute("""
             INSERT INTO report_messages(chat_id,report_day,message_id,page,last_text) VALUES (?,?,?,?,?)
             ON CONFLICT(chat_id,report_day) DO UPDATE SET message_id=excluded.message_id,
@@ -264,36 +282,53 @@ async def refresh_report(client, chat_id, day=None, force=False, page=None):
         """, (chat_id, day, message_id, selected_page, text))
         conn.commit()
         _updated[key] = time.monotonic()
+        return True
 
 
-async def publish_vote_updates(client, accounts, force=False, day=None):
-    """Обновлять админские списки, не дублируя уведомление администратору-владельцу."""
-    from config import ADMIN_IDS
-    from db.models import get_db, get_now, is_admin, get_setting, set_setting
-    conn = get_db()
-    day = day or get_now().date().isoformat()
-    admin_ids = set(ADMIN_IDS) | {r[0] for r in conn.execute("SELECT tg_id FROM users WHERE is_admin=1 AND status='active'")}
-    recipients = admin_ids | {a['owner_tg_id'] for a in accounts if a.get('owner_tg_id')}
-    for chat_id in sorted(recipients):
-        items = report_rows(chat_id, day)
-        admin = chat_id in admin_ids or is_admin(chat_id)
-        if admin or len(items) != 1:
-            await refresh_report(client, chat_id, day, force=force)
-            continue
-        item = items[0]
+async def _send_personal_vote_notices(client, chat_id, items, day):
+    """Отправить обычному пользователю персональные уведомления только по его аккаунтам."""
+    from db.models import get_setting, set_setting
+    single = len(items) == 1
+    for item in items:
         if item['status'] in ('pending', 'running', 'sending'):
             continue
-        marker = f"vote_notice:{chat_id}:{day}:{item['status']}"
+        marker = (
+            f"vote_notice:{chat_id}:{day}:{item['status']}"
+            if single
+            else f"vote_notice:{chat_id}:{item['id']}:{day}:{item['status']}"
+        )
         if get_setting(marker):
             continue
         label = html.escape((item.get('nickname') or item['email'])[:80])
         text = f"<b>{_row_caption(item, day)}</b>\nАккаунт: {label}\n📅 {day}, МСК"
         try:
-            await client.send_message(chat_id, text, parse_mode=ParseMode.HTML,
-                                      reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('👤 Личный кабинет', callback_data='user_cabinet')]]))
+            await client.send_message(
+                chat_id,
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('👤 Личный кабинет', callback_data='user_cabinet')]]),
+            )
             set_setting(marker, '1')
         except Exception:
-            logger.exception('Не удалось отправить статус владельцу одного аккаунта')
+            logger.exception('Не удалось отправить персональный статус владельцу аккаунта')
+
+
+async def publish_vote_updates(client, accounts, force=False, day=None):
+    """Обновлять админские общие списки и персональные уведомления владельцам."""
+    from config import ADMIN_IDS
+    from db.models import get_db, get_now
+    conn = get_db()
+    day = day or get_now().date().isoformat()
+    admin_ids = set(ADMIN_IDS) | {r[0] for r in conn.execute("SELECT tg_id FROM users WHERE is_admin=1 AND status='active'")}
+    recipients = admin_ids | {a['owner_tg_id'] for a in accounts if a.get('owner_tg_id')}
+    for chat_id in sorted(recipients):
+        if chat_id in admin_ids or _is_report_admin(chat_id):
+            await refresh_report(client, chat_id, day, force=force)
+            continue
+        items = report_rows(chat_id, day)
+        if not items:
+            continue
+        await _send_personal_vote_notices(client, chat_id, items, day)
 
 
 async def notify_manual_verification(client):
@@ -303,6 +338,10 @@ async def notify_manual_verification(client):
 
 async def handle_report_callback(client, callback):
     from datetime import date
+    user_id = getattr(getattr(callback, 'from_user', None), 'id', None)
+    if not _is_report_admin(user_id):
+        await callback.answer('⛔ Доступно только администратору', show_alert=True)
+        return
     try:
         _, day, page = callback.data.split(':')
         date.fromisoformat(day)
@@ -311,18 +350,23 @@ async def handle_report_callback(client, callback):
         await callback.answer('Некорректная страница отчёта', show_alert=True)
         return
     # Отчёт в личном чате нельзя открыть от имени другого получателя.
-    if callback.message.chat.id != callback.from_user.id:
+    if callback.message.chat.id != user_id:
         await callback.answer('Откройте отчёт в личном чате с ботом', show_alert=True)
         return
-    await refresh_report(client, callback.from_user.id, day, force=True, page=page)
+    await refresh_report(client, user_id, day, force=True, page=page)
     await callback.answer()
 
 
 async def refresh_saved_reports(client):
-    """После исправления/перезапуска освежить прежние сообщения без новых копий."""
+    """После исправления/перезапуска освежить прежние админские сообщения без новых копий."""
     from datetime import timedelta
     from db.models import get_db, get_now
+    conn = get_db()
     cutoff = (get_now()-timedelta(days=3)).date().isoformat()
-    rows = get_db().execute('SELECT chat_id,report_day FROM report_messages WHERE report_day>=?', (cutoff,)).fetchall()
+    rows = conn.execute('SELECT chat_id,report_day FROM report_messages WHERE report_day>=?', (cutoff,)).fetchall()
     for row in rows:
+        if not _is_report_admin(row['chat_id']):
+            conn.execute('DELETE FROM report_messages WHERE chat_id=?', (row['chat_id'],))
+            conn.commit()
+            continue
         await refresh_report(client, row['chat_id'], row['report_day'], force=True)

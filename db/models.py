@@ -529,7 +529,8 @@ def get_all_accounts(status: str = "") -> list[dict]:
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT * FROM accounts WHERE status != 'deleted' AND deleted_at IS NULL ORDER BY id"
+            "SELECT * FROM accounts WHERE deleted_at IS NULL "
+            "AND LOWER(COALESCE(status, '')) NOT IN ('deleted', 'archived', 'archive') ORDER BY id"
         ).fetchall()
 
     result = []
@@ -1112,7 +1113,8 @@ def get_today_stats() -> dict:
     today = get_now().strftime("%Y-%m-%d")
     
     total = conn.execute(
-        "SELECT COUNT(*) as c FROM accounts WHERE status != 'deleted' AND deleted_at IS NULL"
+        "SELECT COUNT(*) as c FROM accounts WHERE deleted_at IS NULL "
+        "AND LOWER(COALESCE(status, '')) NOT IN ('deleted', 'archived', 'archive')"
     ).fetchone()["c"]
     active = conn.execute(
         "SELECT COUNT(*) as c FROM accounts WHERE status='active' AND deleted_at IS NULL"
@@ -1975,8 +1977,8 @@ def is_email_registered(email: str) -> bool:
 
 def is_admin(tg_id: int) -> bool:
     conn = get_db()
-    row = conn.execute("SELECT is_admin FROM users WHERE tg_id=?", (tg_id,)).fetchone()
-    return row and row["is_admin"] == 1
+    row = conn.execute("SELECT is_admin, status FROM users WHERE tg_id=?", (tg_id,)).fetchone()
+    return bool(row and row["is_admin"] == 1 and (row["status"] or "active") == "active")
 
 
 # ─── Logging ───

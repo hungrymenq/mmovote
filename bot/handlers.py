@@ -342,7 +342,7 @@ async def is_admin_user(tg_id: int) -> bool:
     if tg_id in config.ADMIN_IDS:
         return True
     user = get_user(tg_id)
-    return user and user.get("is_admin") == 1
+    return bool(user and user.get("is_admin") == 1 and (user.get("status") or "active") == "active")
 
 # ─── HELPERS ───
 
@@ -2655,8 +2655,9 @@ async def show_admin_accounts(client: Client, callback: CallbackQuery):
         page = 0
     page = max(0, min(page, pages - 1))
     text = f"📋 **Все аккаунты:** `{len(accounts)}` · страница {page+1}/{pages}\n\n"
-    for acc in accounts[page*page_size:(page+1)*page_size]:
-        text += f"**№{acc['id']}** · владелец `{acc['owner_tg_id']}`\n" + make_account_text(acc)
+    start = page * page_size + 1
+    for idx, acc in enumerate(accounts[page*page_size:(page+1)*page_size], start=start):
+        text += f"**№{idx}** · владелец `{acc['owner_tg_id']}`\n" + make_account_text(acc)
     navigation = []
     if page:
         navigation.append(InlineKeyboardButton('◀', callback_data=f'admin_accounts:{page-1}'))
