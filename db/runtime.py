@@ -206,7 +206,7 @@ def begin_send(task_id):
     now = get_now()
     cursor = conn.execute("""
         UPDATE task_queue SET state='sending',updated_at=?
-        WHERE id=? AND state='running' AND owner_pid=?
+        WHERE id=? AND state IN ('running','sending') AND owner_pid=?
           AND (kind<>'vote' OR EXISTS (
               SELECT 1 FROM accounts a WHERE a.id=task_queue.target_id
               AND a.status='active' AND a.deleted_at IS NULL))

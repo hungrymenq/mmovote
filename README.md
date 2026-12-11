@@ -5,7 +5,7 @@ Telegram-бот для ежедневного голосования на MMOTOP
 ## Что умеет бот
 
 - хранит MMOTOP-аккаунты и пароли в зашифрованном виде;
-- запускает ручное и плановое голосование через Selenium/Chromium;
+- запускает ручное и плановое голосование через Patchright/Chrome (Chromium);
 - проверяет фактический внешний IP прокси и не голосует повторно с одного IP в течение защитного периода;
 - заранее проверяет до 500 кандидатов прокси с целью подготовить 200 подходящих групп внешних IP; фактический результат зависит от источников;
 - при строгом режиме также не использует повторно IPv4-подсеть `/24`;
@@ -24,7 +24,7 @@ Telegram-бот для ежедневного голосования на MMOTOP
 1. Скопируйте `.env.example` в `.env` и заполните обязательные настройки.
 2. Запустите `run_local.bat` или `run.bat`.
 
-Скрипт создаст каталог `venv`, установит зависимости и запустит отдельный контрольный процесс `watchdog.py`, который запускает бот и следит за ним. После подключения в окне появится «Telegram подключён. Контроль живости бота включён».
+Скрипт создаст каталог `.venv`, установит зависимости из `requirements.txt` и браузер (`patchright install chromium`), после чего запустит отдельный контрольный процесс `watchdog.py`, который запускает бот и следит за ним. После подключения в окне появится «Telegram подключён. Контроль живости бота включён».
 
 Оставьте окно запускателя открытым. Для штатной остановки нажмите **Ctrl+C**. Закрытие этого окна, выход из Windows и выключение ПК останавливают также защиту. Служба Windows и автоматический запуск при включении компьютера не устанавливаются. Запуск через `python main.py` обходит контроль; для ручного запуска с защитой используйте `python watchdog.py`.
 
@@ -34,16 +34,17 @@ Telegram-бот для ежедневного голосования на MMOTOP
 
 Настройки контроля имеют безопасные значения по умолчанию, добавлять их в существующий `.env` необязательно: `BOT_HEARTBEAT_INTERVAL=10`, `BOT_HEARTBEAT_TIMEOUT=180`, `BOT_STARTUP_TIMEOUT=300`, `BOT_OPERATION_TIMEOUT=1800` (секунды).
 
-## Ручная установка на Linux/VPS или Termux
+## Ручная установка на Linux/VPS
 
 ```bash
-python -m venv venv
-source venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m patchright install chromium
 python main.py
 ```
 
-Chromium и совместимый ChromeDriver должны быть установлены в системе. Инструкция для Android находится в `TERMUX_SETUP.md`. Docker-конфигурации в текущем составе проекта нет, поэтому команды `docker compose` без отдельного Dockerfile использовать нельзя.
+Предпочтительно наличие системного Google Chrome (`BROWSER_CHANNEL=chrome`); при его отсутствии бот автоматически переключается на встроенный Chromium от Patchright. Docker-конфигурации в текущем составе проекта нет, поэтому команды `docker compose` без отдельного Dockerfile использовать нельзя.
 
 ## Важные настройки `.env`
 
@@ -146,17 +147,17 @@ GEMINI_MODEL=gemini-3.6-flash
 
 В проекте включён локальный Git. `.env`, БД, резервные копии, сессии, журналы и профили Chromium исключены из отслеживания. Публикация на GitHub отдельно не выполнялась.
 
-`requirements.txt` фиксирует проверенные прямые зависимости; `requirements.lock.txt` содержит полный набор версий текущего окружения Python 3.11. Для воспроизводимой установки используйте:
+`requirements.txt` фиксирует проверенные зависимости для Python 3.12 (включая `patchright==1.64.4`, `tgcrypto-pyrofork==1.2.8` и `PySocks==1.7.1`). Для воспроизводимой установки используйте:
 
 ```powershell
-.\venv\Scripts\python.exe -m pip install -r requirements.lock.txt
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ## Локальная проверка без реального голосования
 
 ```powershell
-.\venv\Scripts\python.exe -B -m unittest discover -s tests -v
-.\venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m pip check
 ```
 
 Тесты используют временную SQLite-БД и не запускают реальное голосование на MMOTOP.

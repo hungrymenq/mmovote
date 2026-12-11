@@ -1,15 +1,15 @@
-# Проверенные версии окружения Python 3.11, 13.10.2026
-patchright
-playwright
+# Минимальные проверенные зависимости (Python 3.12)
+patchright==1.64.4
 psutil==7.2.2
 pyrogram==2.0.106
+tgcrypto-pyrofork==1.2.8
 apscheduler==3.11.2
 pytz==2026.2
 tzdata==2026.2
 aiofiles==25.1.0
 python-dotenv==1.2.2
-requests
-PySocks==2.34.2
+requests==2.34.2
+PySocks==1.7.1
 Pillow==12.2.0
 rich==15.0.0
 cryptography==48.0.0

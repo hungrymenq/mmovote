@@ -1,9 +1,11 @@
 import logging
 import os
+import sys
 import threading
 from typing import Optional, Dict, Any, Tuple
 from patchright.sync_api import sync_playwright, Playwright, BrowserContext, Page
 
+import config
 from config import PROFILES_DIR, HEADLESS, CHROMIUM_PATH, BLOCK_IMAGES
 from utils.socks_bridge import Socks5HttpBridge
 
@@ -85,16 +87,11 @@ def create_browser(
 
     playwright = sync_playwright().start()
 
-    args = [
-        "--no-sandbox",
-        "--disable-setuid-sandbox",
-        "--disable-dev-shm-usage",
-        "--disable-accelerated-2d-canvas",
-        "--no-first-run",
-        "--no-zygote",
-        "--disable-gpu",
-        "--disable-blink-features=AutomationControlled",
-    ]
+    args: list[str] = ["--no-first-run"]
+    if sys.platform.startswith("linux"):
+        args.extend(["--disable-dev-shm-usage"])
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
     if block_images:
         args.append("--blink-settings=imagesEnabled=false")
 
@@ -107,8 +104,12 @@ def create_browser(
     if resolved_proxy:
         launch_options["proxy"] = resolved_proxy
 
-    if chromium_path or CHROMIUM_PATH:
-        launch_options["executable_path"] = chromium_path or CHROMIUM_PATH
+    exec_path = chromium_path or CHROMIUM_PATH
+    browser_channel = str(getattr(config, "BROWSER_CHANNEL", "chrome") or "").strip()
+    if exec_path:
+        launch_options["executable_path"] = exec_path
+    elif browser_channel:
+        launch_options["channel"] = browser_channel
 
     context_options: Dict[str, Any] = {}
     if user_agent:
@@ -116,20 +117,29 @@ def create_browser(
     if viewport:
         context_options["viewport"] = viewport
     else:
-        # Размер окна браузера по умолчанию для стабильной работы
-        context_options["viewport"] = {"width": 1600, "height": 900}
+        context_options["no_viewport"] = True
 
-    try:
+    def _launch_ctx(opts: Dict[str, Any]) -> BrowserContext:
         if user_data_dir:
             os.makedirs(user_data_dir, exist_ok=True)
-            context = playwright.chromium.launch_persistent_context(
+            return playwright.chromium.launch_persistent_context(
                 user_data_dir=user_data_dir,
-                **launch_options,
+                **opts,
                 **context_options,
             )
-        else:
-            browser = playwright.chromium.launch(**launch_options)
-            context = browser.new_context(**context_options)
+        browser = playwright.chromium.launch(**opts)
+        return browser.new_context(**context_options)
+
+    try:
+        try:
+            context = _launch_ctx(launch_options)
+        except Exception as ch_err:
+            if "channel" not in launch_options:
+                raise
+            logger.warning(f"Не удалось запустить браузер channel={launch_options['channel']}, откат к встроенному Chromium: {ch_err}")
+            fallback_opts = dict(launch_options)
+            fallback_opts.pop("channel", None)
+            context = _launch_ctx(fallback_opts)
     except Exception:
         if bridge is not None:
             bridge.stop()
@@ -142,19 +152,6 @@ def create_browser(
     if bridge is not None:
         with _BRIDGE_LOCK:
             _CONTEXT_BRIDGES[id(context)] = bridge
-
-    context.add_init_script("""
-        Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-        Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
-        Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
-        window.chrome = { runtime: {} };
-        const originalQuery = window.navigator.permissions.query;
-        window.navigator.permissions.query = (parameters) => (
-            parameters.name === 'notifications'
-                ? Promise.resolve({ state: Notification.permission })
-                : originalQuery(parameters)
-        );
-    """)
 
     if block_images:
         def _route_handler(route):

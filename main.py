@@ -743,6 +743,11 @@ async def start_bot_async():
                       max_instances=1, coalesce=True, misfire_grace_time=3600)
     scheduler.start()
     logger.info(f'✅ Планировщик запущен (подготовка прокси {pre_hour:02d}:{pre_minute:02d} МСК, голосование {vote_hour:02d}:{vote_minute:02d} МСК, очистка {cleanup_hour:02d}:{cleanup_minute:02d} МСК)')
+    try:
+        from utils.proxy import refresh_direct_public_ip
+        await asyncio.to_thread(refresh_direct_public_ip)
+    except Exception:
+        pass
     
     # Start bot client
     logger.info('🤖 Запуск бота…')

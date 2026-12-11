@@ -1510,7 +1510,7 @@ def get_working_proxy(strict_24h: bool = True) -> Optional[str]:
     now = get_now()
     now_str = now.isoformat()
     cooldown_cutoff = (
-        now - timedelta(hours=int(getattr(config, "PROXY_IP_COOLDOWN_HOURS", 2)))
+        now - timedelta(hours=int(getattr(config, "PROXY_IP_COOLDOWN_HOURS", 24)))
     ).isoformat()
     # 1. Предпочитать рабочие прокси, не использованные в настроенный период,
     #    и НЕ привязанные ни к одному аккаунту.

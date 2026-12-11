@@ -70,8 +70,23 @@ class VoteEngine:
             pass
         return False
 
+    @staticmethod
+    def _is_captcha_only_error(error: str) -> bool:
+        low = (error or "").strip().lower()
+        if not low:
+            return False
+        captcha_markers = (
+            "turnstile_missing",
+            "turnstile_failed_passive",
+            "turnstile_failed_timeout",
+            "turnstile_appeared_late",
+            "turnstile_bad_return",
+            "failed_captcha",
+        )
+        return any(marker in low for marker in captcha_markers)
+
     def _should_mark_proxy_failed(self, error: str) -> bool:
-        if account_error_status(error):
+        if account_error_status(error) or self._is_captcha_only_error(error):
             return False
         lower = (error or "").lower()
         network_markers = (
@@ -89,8 +104,13 @@ class VoteEngine:
             return False
         return any(marker in lower for marker in network_markers)
 
-    def _mark_current_proxy_failed(self) -> bool:
-        """Помечает текущий прокси failed и сбрасывает привязку у аккаунта в одной транзакции."""
+    def _mark_current_proxy_failed(self, reason: str = "") -> bool:
+        """Помечает текущий прокси failed и сбрасывает привязку у аккаунта в одной транзакции (не для ошибок капчи)."""
+        if reason and self._is_captcha_only_error(reason):
+            logger.info(
+                f"Ошибка капчи ({reason}) — прокси {redact_proxy(self._voting_proxy)} остаётся working"
+            )
+            return False
         if not self._voting_proxy or not self.current_email:
             logger.warning(
                 f"Пропуск _mark_current_proxy_failed: proxy={bool(self._voting_proxy)}, email={bool(self.current_email)}"
@@ -403,7 +423,7 @@ class VoteEngine:
 
             self._random_delay(3, 5)
 
-            turnstile_present = self.page.locator(".cf-turnstile, iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']").count() > 0
+            turnstile_present = self.page.locator(".cf-turnstile, .g-recaptcha, iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']").count() > 0
             if turnstile_present:
                 ts_status = vote_process.solve_turnstile(self.page, max_wait_sec=5)
                 if ts_status.startswith("failed_"):
@@ -464,19 +484,18 @@ class VoteEngine:
                 result.update(success=True, already_voted=True)
                 return result
 
-            # Проверяем, что страница голосования реально прогрузилась
-            if self.page.locator(".Slider, .QapTcha, .new_vote, input[value*='ПРОГОЛОСОВАТЬ'], #charname input").count() == 0:
-                result["error"] = "Страница голосования не загрузилась (прокси)"
-                return result
-
-            # Бронирование задачи перед циклом голосования. Отказ (бан, нет подписки, гонка) прерывает отправку.
-            if self.before_submit:
-                try:
-                    self.before_submit()
-                except Exception as e:
-                    logger.warning(f"Отправка отменена проверкой before_submit: {e}")
-                    result["error"] = str(e)
-                    result["before_submit_aborted"] = True
+            # Проверяем, что страница голосования реально прогрузилась; при задержке SPA даём 1 мягкий повтор
+            form_loc = self.page.locator(".Slider, .QapTcha, .new_vote, input[value*='ПРОГОЛОСОВАТЬ'], #charname input")
+            if form_loc.count() == 0:
+                if vote_process.check_already_voted(self.page):
+                    result.update(success=True, already_voted=True)
+                    return result
+                self._safe_get(self.server_url, max_retries=1, delay_base=2)
+                if vote_process.check_already_voted(self.page):
+                    result.update(success=True, already_voted=True)
+                    return result
+                if form_loc.count() == 0:
+                    result["error"] = "Страница голосования не загрузилась (прокси)"
                     return result
 
             max_vote_attempts = 3
@@ -505,7 +524,7 @@ class VoteEngine:
                                     break
                     if not reload_ok:
                         result["error"] = "reload_failed"
-                        self._mark_current_proxy_failed()
+                        self._mark_current_proxy_failed("reload_failed")
                         return result
 
                 self._set_stage(f"vote_form_{vote_attempt}")
@@ -523,11 +542,20 @@ class VoteEngine:
                 # Шаг 3: Сдвинули ползунок (QapTcha).
                 logger.info("Шаг 3: Решение QapTcha (ползунок)…")
                 if self._human_check_visible() or self.page.locator(".QapTcha, .Slider").count() > 0:
-                    if not vote_process.solve_qaptcha(self.page):
+                    try:
+                        qaptcha_ok = vote_process.solve_qaptcha(self.page)
+                    except Exception as q_err:
+                        logger.warning(f"Исключение на шаге 3 (QapTcha): {q_err}")
+                        qaptcha_ok = False
+                    if not qaptcha_ok:
                         qaptcha_in_dom = self.page.locator(".QapTcha, .Slider").count() > 0
                         if qaptcha_in_dom and not self._human_check_visible():
-                            logger.warning("QapTcha в DOM, но не отрисован — прокси не прогрузил страницу")
-                            self._mark_current_proxy_failed()
+                            if vote_attempt < 2:
+                                logger.warning("QapTcha в DOM, но не отрисован на попытке 1 — пробуем перезагрузить страницу…")
+                                time.sleep(3)
+                                continue
+                            logger.warning("QapTcha в DOM, но не отрисован после повтора — прокси не прогрузил страницу")
+                            self._mark_current_proxy_failed("qaptcha_not_rendered")
                             result["error"] = "qaptcha_not_rendered"
                             return result
                         result["error"] = VOTE_FORM_BLOCKED
@@ -550,14 +578,25 @@ class VoteEngine:
                 ts_status = vote_process.solve_turnstile(self.page)
                 if not isinstance(ts_status, str):
                     logger.error(f"solve_turnstile вернул не строку: {type(ts_status)} = {ts_status!r}")
-                    self._mark_current_proxy_failed()
                     result["error"] = "turnstile_bad_return"
-                    return result
-                if ts_status.startswith("failed_"):
-                    self._mark_current_proxy_failed()
-                    result["error"] = f"turnstile_{ts_status}"
                     self.last_turnstile_error = result["error"]
                     return result
+                if ts_status.startswith("failed_"):
+                    result["error"] = f"turnstile_{ts_status}"
+                    self.last_turnstile_error = result["error"]
+                    if ts_status == "failed_not_rendered":
+                        self._mark_current_proxy_failed(result["error"])
+                    return result
+
+                # Бронирование отправки непосредственно перед кликом «Проголосовать» (после успешной капчи).
+                if self.before_submit:
+                    try:
+                        self.before_submit()
+                    except Exception as e:
+                        logger.warning(f"Отправка отменена проверкой before_submit: {e}")
+                        result["error"] = str(e)
+                        result["before_submit_aborted"] = True
+                        return result
 
                 # Шаг 6: Нажали "Проголосовать".
                 self._set_stage("submit")
@@ -671,7 +710,7 @@ class VoteEngine:
             return ""
 
     def _human_check_visible(self) -> bool:
-        checks = ".QapTcha .Slider, .Slider, .cf-turnstile, iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']"
+        checks = ".QapTcha .Slider, .Slider, .cf-turnstile, .g-recaptcha, iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']"
         try:
             locs = self.page.locator(checks).all()
             for el in locs:
@@ -929,14 +968,20 @@ class VoteEngine:
                         if vote_err in VOTE_FORM_STOPS and not self.last_turnstile_error:
                             return vote_res
                         if self.last_turnstile_error and resolved_proxy:
-                            logger.warning(f"Turnstile не прошёл через {redact_proxy(resolved_proxy)} ({self.last_turnstile_error}); пробуем другой прокси")
-                            try:
-                                conn = get_db()
-                                conn.execute("UPDATE accounts SET proxy=NULL WHERE email=? AND proxy=? AND deleted_at IS NULL", (email, resolved_proxy))
-                                conn.execute("UPDATE proxies SET status='failed' WHERE proxy=?", (resolved_proxy,))
-                                conn.commit()
-                            except Exception:
-                                pass
+                            if self._is_captcha_only_error(self.last_turnstile_error):
+                                logger.warning(
+                                    f"Капча не пройдена через {redact_proxy(resolved_proxy)} ({self.last_turnstile_error}); "
+                                    f"прокси остаётся working, пробуем другой прокси"
+                                )
+                            else:
+                                logger.warning(f"Turnstile не прошёл через {redact_proxy(resolved_proxy)} ({self.last_turnstile_error}); пробуем другой прокси")
+                                try:
+                                    conn = get_db()
+                                    conn.execute("UPDATE accounts SET proxy=NULL WHERE email=? AND proxy=? AND deleted_at IS NULL", (email, resolved_proxy))
+                                    conn.execute("UPDATE proxies SET status='failed' WHERE proxy=?", (resolved_proxy,))
+                                    conn.commit()
+                                except Exception:
+                                    pass
                         if account_error_status(vote_err):
                             result["error"] = vote_err
                             return result

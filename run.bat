@@ -19,7 +19,7 @@ if errorlevel 1 (
 
 :python_ready
 if not exist .venv (
-    echo [ИНФО] Создание виртуального окружения (uv)...
+    echo [ИНФО] Создание виртуального окружения...
     python -m venv .venv
     if errorlevel 1 (
         echo [ОШИБКА] Не удалось создать виртуальное окружение.
@@ -30,32 +30,51 @@ if not exist .venv (
 
 call .venv\Scripts\activate.bat
 
-if not exist .venv\Lib\site-packages\patchright (
-    echo [ИНФО] Установка зависимостей...
-    python -m pip install --upgrade pip
-    python -m pip install -r requirements.txt
-    if errorlevel 1 (
-        echo [ОШИБКА] Не удалось установить зависимости.
-        pause
-        exit /b 1
-    )
-    echo [ИНФО] Установка Chromium для Patchright...
-    python -m patchright install chromium
-    if errorlevel 1 (
-        echo [ОШИБКА] Не удалось установить Chromium.
-        pause
-        exit /b 1
-    )
+set "REQS_STAMP=.venv\.reqs_installed"
+set NEED_REQS=0
+if not exist .venv\Lib\site-packages\patchright set NEED_REQS=1
+if not exist "%REQS_STAMP%" set NEED_REQS=1
+if %NEED_REQS% equ 0 (
+    fc /b requirements.txt "%REQS_STAMP%" >nul 2>&1
+    if errorlevel 1 set NEED_REQS=1
 )
 
-if not exist .env (
-    echo [ВНИМАНИЕ] Файл .env не найден. Создаю его из шаблона.
-    copy .env.example .env > nul
-    notepad .env
+if %NEED_REQS% equ 0 goto deps_ready
+
+echo [ИНФО] Установка или обновление зависимостей...
+where uv >nul 2>&1
+if errorlevel 1 goto use_pip_deps
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt
+goto after_deps
+
+:use_pip_deps
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+
+:after_deps
+if errorlevel 1 (
+    echo [ОШИБКА] Не удалось установить зависимости.
     pause
-    exit /b 0
+    exit /b 1
+)
+copy /y requirements.txt "%REQS_STAMP%" > nul
+echo [ИНФО] Проверка/установка Chromium для Patchright...
+python -m patchright install chromium
+if errorlevel 1 (
+    echo [ОШИБКА] Не удалось установить Chromium.
+    pause
+    exit /b 1
 )
 
+:deps_ready
+if exist .env goto env_ready
+echo [ВНИМАНИЕ] Файл .env не найден. Создаю его из шаблона.
+copy .env.example .env > nul
+notepad .env
+pause
+exit /b 0
+
+:env_ready
 set CRASH_COUNT=0
 
 :loop

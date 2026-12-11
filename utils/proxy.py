@@ -99,8 +99,31 @@ def _append_scraped_lines(proxies: List[str], body: str, proto: str) -> int:
     return len(proxies) - before
 
 
+_DIRECT_PUBLIC_IP = ""
+_DIRECT_PUBLIC_IP_AT = 0.0
+
+
+def refresh_direct_public_ip(ttl_sec: float = 300.0) -> str:
+    """Кэширует собственный публичный IP хоста для отсечения прозрачных (transparent) прокси."""
+    global _DIRECT_PUBLIC_IP, _DIRECT_PUBLIC_IP_AT
+    now_m = time.monotonic()
+    if _DIRECT_PUBLIC_IP and (now_m - _DIRECT_PUBLIC_IP_AT) < ttl_sec:
+        return _DIRECT_PUBLIC_IP
+    try:
+        r = requests.get("https://api.ipify.org", timeout=4)
+        if r.status_code == 200:
+            ip_val = str(ipaddress.ip_address((r.text or "").strip()))
+            if not _is_private_or_reserved(ip_val):
+                _DIRECT_PUBLIC_IP = ip_val
+                _DIRECT_PUBLIC_IP_AT = now_m
+                return _DIRECT_PUBLIC_IP
+    except Exception:
+        pass
+    return _DIRECT_PUBLIC_IP
+
+
 def _extract_public_ip(response: requests.Response) -> str:
-    """Извлечь и проверить публичный внешний IP из текстового или JSON-ответа."""
+    """Извлечь и проверить публичный внешний IP; отклоняет мульти-IP (X-Forwarded-For) ответы."""
     candidates = []
     text = (response.text or "").strip()
     if text:
@@ -112,17 +135,25 @@ def _extract_public_ip(response: requests.Response) -> str:
     except Exception:
         pass
 
+    found_ips = []
+    seen = set()
     for candidate in candidates:
         for part in str(candidate).replace(",", " ").split():
             value = part.strip("[]{}\"'")
             try:
                 ip_obj = ipaddress.ip_address(value)
-                if _is_private_or_reserved(str(ip_obj)):
-                    continue
-                return str(ip_obj)
+                ip_str = str(ip_obj)
+                if ip_str not in seen:
+                    seen.add(ip_str)
+                    found_ips.append(ip_str)
             except ValueError:
                 continue
-    return ""
+
+    if len(found_ips) != 1:
+        return ""
+    if _is_private_or_reserved(found_ips[0]):
+        return ""
+    return found_ips[0]
 
 
 def parse_proxy(proxy_str: str) -> Optional[dict]:
@@ -281,6 +312,11 @@ def check_proxy(proxy_str: str, timeout: int = 10, *, save_to_pool: bool = True,
                 if not ip:
                     logger.debug(f'Сервис проверки прокси не вернул корректный внешний IP: {test_url}')
                     continue
+                if _DIRECT_PUBLIC_IP and ip == _DIRECT_PUBLIC_IP:
+                    logger.warning(f'Прокси {redact_proxy(normalized_str)} не анонимен (совпадает с реальным IP хоста)')
+                    if update_db:
+                        _mark_proxy_failed_if_present(normalized_str, proxy_str)
+                    return False, elapsed, "", ""
                 if max_latency_ms and elapsed > max_latency_ms:
                     logger.debug(f'Прокси слишком медленный ({elapsed}ms > {max_latency_ms}ms): {redact_proxy(normalized_str)}')
                     if update_db:

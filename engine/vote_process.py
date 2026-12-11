@@ -10,6 +10,10 @@ import config
 logger = logging.getLogger("mmovote.vote_process")
 
 TURNSTILE_IFRAME_SELECTOR = "iframe[src*='challenges.cloudflare.com'], iframe[src*='turnstile']"
+TURNSTILE_CONTAINER_CB_SELECTOR = ".cf-turnstile input[type='checkbox'], .g-recaptcha input[type='checkbox']"
+TURNSTILE_RESPONSE_SELECTOR = (
+    "input[name='cf-turnstile-response'], input[name='g-recaptcha-response'], textarea[name='g-recaptcha-response']"
+)
 TURNSTILE_CHECKBOX_SELECTORS = (
     "input[type='checkbox']",
     ".cb-c",
@@ -148,10 +152,19 @@ def solve_qaptcha(page: Page) -> bool:
 
 
 def _read_turnstile_token(page: Page) -> str:
-    """Читает текущее значение скрытого поля cf-turnstile-response."""
+    """Читает токен Turnstile из cf-turnstile-response или g-recaptcha-response (compat=recaptcha)."""
     try:
         raw = page.evaluate(
-            "() => (document.getElementsByName('cf-turnstile-response')[0] || {}).value || ''"
+            """() => {
+                for (const name of ['cf-turnstile-response', 'g-recaptcha-response']) {
+                    const els = document.getElementsByName(name);
+                    for (const el of els) {
+                        const val = (el && el.value ? String(el.value) : '').trim();
+                        if (val) return val;
+                    }
+                }
+                return '';
+            }"""
         )
         return str(raw or "").strip()
     except Exception:
@@ -189,15 +202,20 @@ def _is_locator_rendered(locator) -> bool:
 
 
 def _has_turnstile_failure_banner(page: Page) -> bool:
-    """Проверяет явный текстовый сбой Turnstile в HTML страницы."""
+    """Проверяет видимый текстовый баннер сбоя Turnstile на странице."""
     try:
-        raw_content = page.content()
-        if not isinstance(raw_content, str):
+        locs = page.locator("text=/сбой проверки/i").all()
+        if locs:
+            for el in locs:
+                try:
+                    if el.is_visible():
+                        return True
+                except Exception:
+                    continue
             return False
-        content = raw_content.lower()
-        return "сбой проверки" in content and "display: none" not in content
     except Exception:
-        return False
+        pass
+    return False
 
 
 def _poll_turnstile_token(page: Page, wait_seconds: float, step_ms: int = 500, check_frame: bool = True) -> tuple[str, bool]:
@@ -293,6 +311,39 @@ def _click_turnstile_widget(page: Page, iframe_locator, visible_wait_ms: Optiona
         return False, True, used_selector
 
 
+def _click_iframe_box(page: Page, iframe_locator) -> bool:
+    """Человекоподобный клик мышью по области чекбокса (или центру) cross-origin iframe Turnstile."""
+    try:
+        iframe_locator.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    try:
+        box = iframe_locator.bounding_box()
+    except Exception:
+        box = None
+    if not isinstance(box, dict):
+        return False
+    width = float(box.get("width", 0) or 0)
+    height = float(box.get("height", 0) or 0)
+    if width <= 0 or height <= 0:
+        return False
+
+    # В стандартном виджете Turnstile (~300x65) чекбокс слева (~28-32px); в компактном — по центру
+    offset_x = min(width * 0.5, 30.0) if width >= 80.0 else width * 0.5
+    cx = float(box["x"]) + offset_x + random.uniform(-3.0, 3.0)
+    cy = float(box["y"]) + height * 0.5 + random.uniform(-3.0, 3.0)
+
+    start_x = max(1.0, cx - random.uniform(45.0, 110.0))
+    start_y = max(1.0, cy + random.uniform(-25.0, 25.0))
+    page.wait_for_timeout(random.randint(400, 900))
+    page.mouse.move(start_x, start_y, steps=random.randint(4, 8))
+    page.wait_for_timeout(random.randint(80, 180))
+    page.mouse.move(cx, cy, steps=random.randint(8, 16))
+    page.wait_for_timeout(random.randint(120, 260))
+    page.mouse.click(cx, cy)
+    return True
+
+
 def solve_turnstile(page: Page, max_wait_sec: Optional[int] = None) -> str:
     """State-machine для Cloudflare Turnstile.
 
@@ -345,8 +396,8 @@ def solve_turnstile(page: Page, max_wait_sec: Optional[int] = None) -> str:
             return _finish("failed_timeout")
 
         iframe_all = page.locator(TURNSTILE_IFRAME_SELECTOR)
-        direct_cb = page.locator(".cf-turnstile input[type='checkbox']")
-        resp_input = page.locator("input[name='cf-turnstile-response']")
+        direct_cb = page.locator(TURNSTILE_CONTAINER_CB_SELECTOR)
+        resp_input = page.locator(TURNSTILE_RESPONSE_SELECTOR)
 
         n_iframes = _safe_count(iframe_all)
         n_direct_cb = _safe_count(direct_cb)
@@ -394,9 +445,18 @@ def solve_turnstile(page: Page, max_wait_sec: Optional[int] = None) -> str:
                     return _finish("solved")
                 return _finish("failed_timeout")
 
-            # Состояние D: iframe видим, чекбокс невидим -> managed challenge, ждём пассивно
+            # Состояние D: iframe видим, чекбокс невидим (cross-origin / managed challenge)
+            # 1) Сначала коротко ждём пассивно (вдруг токен выдастся сам)
             cb_visible = False
-            token, failed = _poll_turnstile_token(page, passive_wait_sec, step_ms=500, check_frame=True)
+            initial_passive = min(5.0, passive_wait_sec)
+            token, failed = _poll_turnstile_token(page, initial_passive, step_ms=500, check_frame=True)
+            if token:
+                return _finish("solved_passive")
+            # 2) Если пассивно токен не пришёл — кликаем мышью по координатам видимого iframe
+            if not failed and _click_iframe_box(page, iframe_locator):
+                used_selector = "iframe_box_click"
+            rem_passive = max(2.0, passive_wait_sec - initial_passive)
+            token, failed = _poll_turnstile_token(page, rem_passive, step_ms=500, check_frame=True)
             if token:
                 return _finish("solved_passive")
             return _finish("failed_passive")

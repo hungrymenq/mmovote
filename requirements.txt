@@ -1,9 +1,9 @@
-# Проверенные версии окружения Python 3.11, 13.10.2026
-patchright
-playwright
+# Проверенные версии окружения Python 3.12 (Windows / Linux)
+patchright==1.64.4
 psutil==7.2.2
 pyrogram==2.0.106
-# tgcrypto==1.2.5  # Отключено: не собирается на Windows без Visual C++, не требуется для работы бота
+# tgcrypto==1.2.5  # Отключено: не собирается на Windows без Visual C++
+tgcrypto-pyrofork==1.2.8  # Готовый wheel для Windows / Python 3.12 (реализует модуль tgcrypto)
 apscheduler==3.11.2
 pytz==2026.2
 tzdata==2026.2
