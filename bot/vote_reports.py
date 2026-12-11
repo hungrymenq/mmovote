@@ -126,7 +126,7 @@ def report_rows(chat_id, day):
     tasks_by_key = {
         r['task_key']: r
         for r in conn.execute(
-            "SELECT task_key,state,next_attempt_at,last_error FROM task_queue WHERE kind='vote' AND substr(task_key,-10)=?",
+            "SELECT task_key,state,next_attempt_at,last_error,fail_attempts FROM task_queue WHERE kind='vote' AND substr(task_key,-10)=?",
             (day,),
         ).fetchall()
     }
@@ -169,8 +169,18 @@ def report_rows(chat_id, day):
         reason = ''
         action = ''
         action_at = None
+        import config
+        max_fails = int(getattr(config, 'MAX_DAILY_FAIL_ATTEMPTS', 20))
+        is_quarantined = bool(
+            not confirmed
+            and task
+            and task['state'] == 'failed'
+            and int(task['fail_attempts'] or 0) >= max_fails
+        )
         if status == 'attempted':
             reason = _public_failure_reason(vote['error'] if vote else '')
+            if is_quarantined:
+                reason = f'{reason} · Карантин: требует ручного разбора' if reason else 'Карантин: требует ручного разбора'
         if status in WAITING_STATUSES and check_vote:
             if check_vote['check_error']:
                 check_reason = _public_failure_reason(check_vote['check_error'], history=True)
@@ -181,7 +191,7 @@ def report_rows(chat_id, day):
                 action = 'сверка'
             else:
                 reason = f'{reason} · Проверьте доступ к аккаунту' if reason else 'Проверьте доступ к аккаунту'
-        if is_today and status in ('pending', 'attempted', 'deferred'):
+        if is_today and status in ('pending', 'attempted', 'deferred') and not is_quarantined:
             cooldown_at = None
             if a['next_vote_allowed']:
                 try:

@@ -574,14 +574,18 @@ def get_active_accounts(ignore_backoff: bool = False) -> list[dict]:
         params.extend(admin_ids)
     params.extend([now_str, now_str, now_str, str(config.SERVER_ID), today,
                    str(config.SERVER_ID), today, str(config.SERVER_ID), today])
-    backoff_clause = ""
+    quarantine_clause = ""
     if not ignore_backoff:
-        backoff_clause = """
+        max_fails = int(getattr(config, "MAX_DAILY_FAIL_ATTEMPTS", 20))
+        quarantine_clause = """
         AND NOT EXISTS (
-            SELECT 1 FROM task_queue t WHERE t.target_id=a.id AND t.kind='vote'
-              AND t.state IN ('failed','deferred') AND t.next_attempt_at>?
+            SELECT 1 FROM task_queue t
+            WHERE t.task_key='vote:'||a.id||':'||COALESCE(NULLIF(a.server_id,''), ?)||':'||?
+              AND t.kind='vote'
+              AND t.state='failed'
+              AND COALESCE(t.fail_attempts, 0) >= ?
         )"""
-        params.append(now_str)
+        params.extend([str(config.SERVER_ID), today, max_fails])
 
     query = f"""
         SELECT a.* FROM accounts a
@@ -616,7 +620,7 @@ def get_active_accounts(ignore_backoff: bool = False) -> list[dict]:
                     AND t.state IN ('awaiting_confirm','uncertain')
                 )
             )
-        ){backoff_clause}
+        ){quarantine_clause}
         ORDER BY CASE WHEN a.last_vote IS NULL THEN 0 ELSE 1 END, a.last_vote ASC
     """
     rows = conn.execute(query, tuple(params)).fetchall()
@@ -747,7 +751,7 @@ def reset_all_account_statuses():
         """)
         conn.execute("""
             UPDATE task_queue
-            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0,
+            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0, fail_attempts=0,
                 updated_at=?, finished_at=?, last_error='Сброс ошибок администратором'
             WHERE kind='vote' AND state IN ('failed', 'deferred')
         """, (now_iso, now_iso))
@@ -1592,7 +1596,7 @@ def force_reset_all_accounts():
         conn.execute("DELETE FROM vote_confirmations WHERE vote_day=?", (today,))
         conn.execute("""
             UPDATE task_queue
-            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0,
+            SET state='cancelled', owner_pid=NULL, next_attempt_at=NULL, attempts=0, fail_attempts=0,
                 updated_at=?, finished_at=?, last_error='Сброшено администратором'
             WHERE kind='vote'
               AND (

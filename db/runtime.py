@@ -23,7 +23,8 @@ def migrate_runtime(conn):
             id INTEGER PRIMARY KEY, task_key TEXT NOT NULL UNIQUE,
             kind TEXT NOT NULL, target_id INTEGER NOT NULL DEFAULT 0,
             payload TEXT NOT NULL DEFAULT '{}', state TEXT NOT NULL DEFAULT 'pending',
-            attempts INTEGER NOT NULL DEFAULT 0, owner_pid INTEGER,
+            attempts INTEGER NOT NULL DEFAULT 0, fail_attempts INTEGER NOT NULL DEFAULT 0,
+            owner_pid INTEGER,
             updated_at TEXT NOT NULL, next_attempt_at TEXT,
             started_at TEXT, finished_at TEXT, last_error TEXT NOT NULL DEFAULT ''
         );
@@ -55,6 +56,7 @@ def migrate_runtime(conn):
         ('votes', 'attempt_key', 'TEXT'),
         ('votes', 'check_error', "TEXT NOT NULL DEFAULT ''"),
         ('proxies', 'next_check_at', 'TEXT'),
+        ('task_queue', 'fail_attempts', 'INTEGER NOT NULL DEFAULT 0'),
     ]:
         columns = {r[1] for r in conn.execute('PRAGMA table_info(' + table + ')')}
         if column not in columns:
@@ -142,10 +144,12 @@ def repair_history_regression():
 
 
 def claim_task(task_key, kind, target_id, payload=None, *, allow_unconfirmed=False, ignore_backoff=False):
-    """Атомарно взять безопасную задачу; выполняющуюся или завершённую задачу не повторять."""
+    """Атомарно взять безопасную задачу; выполняющуюся или заблокированную карантином не повторять."""
+    import config
     from db.models import get_db, get_now
     conn = get_db()
     now = get_now().isoformat()
+    max_fails = int(getattr(config, 'MAX_DAILY_FAIL_ATTEMPTS', 20))
     try:
         conn.execute('BEGIN IMMEDIATE')
         conn.execute("""
@@ -156,8 +160,14 @@ def claim_task(task_key, kind, target_id, payload=None, *, allow_unconfirmed=Fal
         allowed_states = ('pending', 'failed', 'cancelled', 'deferred')
         if allow_unconfirmed:
             allowed_states = (*allowed_states, 'uncertain', 'awaiting_confirm')
+        quarantined = (
+            (not ignore_backoff)
+            and row['kind'] == 'vote'
+            and row['state'] == 'failed'
+            and int(row['fail_attempts'] or 0) >= max_fails
+        )
         backoff_blocked = (not ignore_backoff) and bool(row['next_attempt_at'] and row['next_attempt_at'] > now)
-        if row['state'] not in allowed_states or backoff_blocked:
+        if row['state'] not in allowed_states or quarantined or backoff_blocked:
             conn.commit()
             return None
         conn.execute("""
@@ -217,20 +227,28 @@ def begin_send(task_id):
 
 
 def finish_task(task_id, state, error='', commit=True):
+    """Зафиксировать итог задачи без экспоненциального backoff; считать только реальные failed."""
+    import config
     from db.models import get_db, get_now
     conn = get_db()
     now = get_now()
-    retry = None
-    if state in ('deferred', 'failed'):
-        task = conn.execute('SELECT kind,attempts FROM task_queue WHERE id=?', (task_id,)).fetchone()
-        minutes = 15 if state == 'deferred' else 60
-        if task and task['kind'] == 'vote':
-            minutes = min(240, minutes * 2 ** max(0, min(task['attempts'] - 1, 4)))
-        retry = (now + timedelta(minutes=minutes)).isoformat()
-    conn.execute("""
-        UPDATE task_queue SET state=?,updated_at=?,next_attempt_at=?,last_error=?,
-        finished_at=?,owner_pid=NULL WHERE id=?
-    """, (state, now.isoformat(), retry, error[:300], now.isoformat(), task_id))
+    if state == 'failed':
+        conn.execute("""
+            UPDATE task_queue SET state=?,updated_at=?,next_attempt_at=NULL,last_error=?,
+            finished_at=?,owner_pid=NULL,fail_attempts=COALESCE(fail_attempts,0)+1 WHERE id=?
+        """, (state, now.isoformat(), error[:300], now.isoformat(), task_id))
+        row = conn.execute('SELECT kind,target_id,fail_attempts FROM task_queue WHERE id=?', (task_id,)).fetchone()
+        max_fails = int(getattr(config, 'MAX_DAILY_FAIL_ATTEMPTS', 20))
+        if row and row['kind'] == 'vote' and int(row['fail_attempts'] or 0) >= max_fails:
+            logger.warning(
+                "Аккаунт №%s достиг порога ошибок (%s/%s) и переведён в суточный карантин — требует ручного разбора (%s)",
+                row['target_id'], row['fail_attempts'], max_fails, error[:120],
+            )
+    else:
+        conn.execute("""
+            UPDATE task_queue SET state=?,updated_at=?,next_attempt_at=NULL,last_error=?,
+            finished_at=?,owner_pid=NULL WHERE id=?
+        """, (state, now.isoformat(), error[:300], now.isoformat(), task_id))
     if commit:
         conn.commit()
 

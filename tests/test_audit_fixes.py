@@ -762,8 +762,8 @@ class AuditFixesTest(IsolatedDBTestCase):
             (a_wait, config.SERVER_ID, "WaitLkNick", now.isoformat(), "uncertain"),
         )
         conn.execute(
-            "INSERT INTO task_queue(task_key, kind, target_id, state, next_attempt_at, updated_at) VALUES (?,?,?,?,?,?)",
-            (f"vote:{a_def}:{config.SERVER_ID}:{today}", "vote", a_def, "deferred", (now + timedelta(hours=1)).isoformat(), now.isoformat()),
+            "INSERT INTO task_queue(task_key, kind, target_id, state, fail_attempts, updated_at) VALUES (?,?,?,?,?,?)",
+            (f"vote:{a_def}:{config.SERVER_ID}:{today}", "vote", a_def, "failed", config.MAX_DAILY_FAIL_ATTEMPTS, now.isoformat()),
         )
         conn.commit()
         reserve_proxy_exit_ip("http://198.51.100.66:8080", "198.51.100.66")
@@ -2001,6 +2001,242 @@ class AuditFixesTest(IsolatedDBTestCase):
             self.assertFalse(vote_reports._is_report_admin(banned_admin))
         finally:
             config.ADMIN_IDS = orig_admins
+
+    def test_carousel_success_excluded(self):
+        import asyncio
+        from db.models import add_account, add_user
+        from services.batch_voting import run_batch
+
+        add_user(9101, "cu1", is_admin=True)
+        a1 = add_account("ok1@example.com", "secret123", "Ok1", owner_tg_id=9101)
+        a2 = add_account("ok2@example.com", "secret123", "Ok2", owner_tg_id=9101)
+        calls = []
+
+        def fake_run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
+            calls.append(account["id"])
+            return {"success": True, "already_voted": False, "task_state": "awaiting_confirm"}
+
+        with patch("services.batch_voting.run_vote", side_effect=fake_run_vote):
+            res = asyncio.run(run_batch(None, [{"id": a1, "email": "ok1@example.com"}, {"id": a2, "email": "ok2@example.com"}]))
+
+        self.assertEqual(sorted(calls), [a1, a2])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(r["success"] for r in res))
+
+    def test_carousel_failed_requeued_with_priority(self):
+        import asyncio
+        from db.models import add_account, add_user, get_active_accounts
+        from db.runtime import claim_task, finish_task
+        from services.batch_voting import run_batch
+
+        add_user(9102, "cu2", is_admin=True)
+        a1 = add_account("flaky@example.com", "secret123", "Flaky", owner_tg_id=9102)
+        a2 = add_account("fresh@example.com", "secret123", "Fresh", owner_tg_id=9102)
+
+        # No exponential backoff blackout in finish_task / get_active_accounts
+        today = __import__("db.models", fromlist=["get_now"]).get_now().date().isoformat()
+        t = claim_task(f"vote:{a1}:{config.SERVER_ID}:{today}", "vote", a1, {})
+        finish_task(t["id"], "failed", "temporary turnstile fail")
+        from db.models import get_db
+        row = get_db().execute("SELECT next_attempt_at, fail_attempts FROM task_queue WHERE id=?", (t["id"],)).fetchone()
+        self.assertIsNone(row["next_attempt_at"])
+        self.assertEqual(row["fail_attempts"], 1)
+        # Fresh account a2 has 0 attempts vs a1 (1 attempt), and BOTH remain active
+        active_ids = {a["id"] for a in get_active_accounts()}
+        self.assertEqual(active_ids, {a1, a2})
+
+        # Carousel priority runs attempts=0 (a2) before attempts=1 (a1), and retries failures in the same cycle
+        order = []
+        state = {"a1_calls": 0}
+        orig_conc = config.MAX_CONCURRENT_VOTES
+        config.MAX_CONCURRENT_VOTES = 1
+        try:
+            def fake_run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
+                order.append(account["id"])
+                if account["id"] == a1:
+                    state["a1_calls"] += 1
+                    if state["a1_calls"] == 1:
+                        return {"success": False, "error": "temp"}
+                    return {"success": True}
+                return {"success": True}
+
+            # Clear initial task row so both start attempts=0; a1 fails on 1st try, then runs AFTER fresh a2!
+            get_db().execute("DELETE FROM task_queue")
+            get_db().commit()
+            accounts = [{"id": a1, "email": "flaky@example.com"}, {"id": a2, "email": "fresh@example.com"}]
+            with patch("services.batch_voting.run_vote", side_effect=fake_run_vote):
+                res = asyncio.run(run_batch(None, accounts))
+        finally:
+            config.MAX_CONCURRENT_VOTES = orig_conc
+
+        self.assertEqual(order, [a1, a2, a1])
+        self.assertTrue(all(r["success"] for r in res))
+
+    def test_carousel_quarantine_after_20_separate_from_deferred(self):
+        import asyncio
+        from bot import vote_reports
+        from db.models import add_account, add_user, get_active_accounts, get_db, get_now, save_vote_result
+        from db.runtime import claim_task, finish_task
+        from services.batch_voting import run_batch
+
+        add_user(9103, "cu3", is_admin=True)
+        a_bad = add_account("bad20@example.com", "secret123", "Bad20", owner_tg_id=9103)
+        a_def = add_account("defonly@example.com", "secret123", "DefOnly", owner_tg_id=9103)
+        now = get_now()
+        today = now.date().isoformat()
+        yesterday = (now - timedelta(days=1)).date().isoformat()
+
+        # Yesterday's 20 failures must NOT block today's get_active_accounts
+        t_old = claim_task(f"vote:{a_bad}:{config.SERVER_ID}:{yesterday}", "vote", a_bad, {})
+        for _ in range(20):
+            finish_task(t_old["id"], "failed", "old error")
+        self.assertEqual({a["id"] for a in get_active_accounts()}, {a_bad, a_def})
+
+        # 25 deferred attempts never increment fail_attempts and never quarantine a_def
+        t_def = claim_task(f"vote:{a_def}:{config.SERVER_ID}:{today}", "vote", a_def, {})
+        for _ in range(25):
+            finish_task(t_def["id"], "deferred", "нет доступных рабочих прокси")
+        row_def = get_db().execute("SELECT fail_attempts, next_attempt_at FROM task_queue WHERE id=?", (t_def["id"],)).fetchone()
+        self.assertEqual(row_def["fail_attempts"], 0)
+        self.assertIsNone(row_def["next_attempt_at"])
+        self.assertIn(a_def, {a["id"] for a in get_active_accounts()})
+
+        # Carousel quarantines a_bad strictly at MAX_DAILY_FAIL_ATTEMPTS (20) real errors
+        bad_calls = {"n": 0}
+        def_calls = {"n": 0}
+
+        def fake_run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
+            from db.models import close_db
+            try:
+                if account["id"] == a_bad:
+                    bad_calls["n"] += 1
+                    t = claim_task(f"vote:{a_bad}:{config.SERVER_ID}:{today}", "vote", a_bad, {}, ignore_backoff=True)
+                    res = {"success": False, "error": "site glitch", "task_id": t["id"], "task_state": "failed",
+                           "attempt_key": f"task:{t['id']}:{t['attempts']}"}
+                    save_vote_result(account, res, server_id=str(config.SERVER_ID))
+                    return res
+                def_calls["n"] += 1
+                return {"success": False, "deferred": True, "error": "нет доступных рабочих прокси", "task_state": "deferred"}
+            finally:
+                close_db()
+
+        with patch("services.batch_voting.run_vote", side_effect=fake_run_vote), \
+             self.assertLogs("mmovote.voting", level="WARNING") as cm:
+            res = asyncio.run(run_batch(None, [
+                {"id": a_bad, "email": "bad20@example.com", "server_id": config.SERVER_ID},
+                {"id": a_def, "email": "defonly@example.com", "server_id": config.SERVER_ID},
+            ], max_deferred_rounds=3))
+
+        self.assertEqual(bad_calls["n"], 20)
+        self.assertEqual(def_calls["n"], 3)
+        self.assertTrue(res[0].get("quarantined"))
+        self.assertFalse(res[1].get("quarantined"))
+        self.assertTrue(any("требует ручного разбора" in line for line in cm.output))
+
+        # After 20 real fails: a_bad is excluded from get_active_accounts (until tomorrow/reset), a_def remains eligible
+        self.assertEqual([a["id"] for a in get_active_accounts()], [a_def])
+        self.assertIsNone(claim_task(f"vote:{a_bad}:{config.SERVER_ID}:{today}", "vote", a_bad, {}))
+
+        # Report marks a_bad as quarantined without scheduling retry
+        report = vote_reports.report_rows(9103, today)
+        bad_row = next(r for r in report if r["id"] == a_bad)
+        self.assertIn("требует ручного разбора", bad_row["reason"])
+        self.assertEqual(bad_row["action"], "")
+
+    def test_carousel_proxy_timeout_returns_deferred_and_advances_queue(self):
+        from db.models import add_account, add_user
+        from engine.voter import VoteEngine
+
+        add_user(9104, "cu4", is_admin=True)
+        a1 = add_account("tout1@example.com", "secret123", "Tout1", owner_tg_id=9104)
+        a2 = add_account("tout2@example.com", "secret123", "Tout2", owner_tg_id=9104)
+
+        orig_wait = config.WAIT_FOR_PROXY_UNTIL_FOUND
+        orig_pause = config.PROXY_RETRY_PAUSE_SECONDS
+        config.WAIT_FOR_PROXY_UNTIL_FOUND = True
+        config.PROXY_RETRY_PAUSE_SECONDS = 1
+        try:
+            # 1. _acquire_vote_proxy stops when deadline expires even with WAIT_FOR_PROXY_UNTIL_FOUND=True
+            eng = VoteEngine()
+            eng.current_email = "tout1@example.com"
+            fake_clock = {"t": 100.0}
+
+            def fake_monotonic():
+                return fake_clock["t"]
+
+            def fake_resolve(*args, **kwargs):
+                fake_clock["t"] += 15.0
+                return None
+
+            with patch("engine.voter.time.monotonic", side_effect=fake_monotonic), \
+                 patch("engine.voter.resolve_and_verify_proxy", side_effect=fake_resolve), \
+                 patch("engine.voter.time.sleep"):
+                res = eng.run_account("tout1@example.com", "secret123", "Tout1", proxy_wait_timeout=20)
+            self.assertFalse(res["success"])
+            self.assertTrue(res.get("deferred"))
+            self.assertEqual(res["error"], "нет доступных рабочих прокси")
+
+            # 2. run_all_active uses VoteCarousel + proxy_wait_timeout and moves to second account
+            seen = []
+            def fake_run_vote(account, is_cancelled=None, proxy_wait_timeout=None):
+                seen.append((account["id"], proxy_wait_timeout))
+                if account["id"] == a1:
+                    return {"success": False, "deferred": True, "error": "нет доступных рабочих прокси", "task_state": "deferred"}
+                return {"success": True}
+
+            with patch("services.voting.run_vote", side_effect=fake_run_vote):
+                res_all = eng.run_all_active(proxy_wait_timeout=45, max_deferred_rounds=2)
+            self.assertEqual(seen, [(a1, 45), (a2, 45), (a1, 45)])
+            self.assertEqual(len(res_all), 2)
+            self.assertTrue(res_all[1]["success"])
+        finally:
+            config.WAIT_FOR_PROXY_UNTIL_FOUND = orig_wait
+            config.PROXY_RETRY_PAUSE_SECONDS = orig_pause
+
+    def test_verify_votes_does_not_block_or_interrupt_active_voting(self):
+        import asyncio
+        from bot import handlers
+        from db.models import add_account, add_user, get_db, get_now
+        import main
+
+        add_user(9105, "cu5", is_admin=True)
+        acc_id = add_account("ver1@example.com", "secret123", "Ver1", owner_tg_id=9105)
+        add_account("ver2@example.com", "secret123", "Ver2", owner_tg_id=9105)
+        old_time = (get_now() - timedelta(hours=4)).isoformat()
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO votes(account_id, server_id, nickname, voted_at, status) VALUES (?,?,?,?,?)",
+            (acc_id, config.SERVER_ID, "Ver1", old_time, "submitted"),
+        )
+        conn.commit()
+
+        orig_in_progress = handlers.voting_in_progress
+        try:
+            # 1. If voting_in_progress=True, verify_votes returns immediately without calling verify_votes_sync
+            handlers.voting_in_progress = True
+            with patch.object(main, "verify_votes_sync") as mock_sync:
+                asyncio.run(main.verify_votes())
+            mock_sync.assert_not_called()
+
+            # 2. verify_votes_sync stops cleanly before checking if is_cancelled() signals active voting
+            handlers.voting_in_progress = False
+            with patch("engine.voter.VoteEngine") as mock_eng:
+                updates = main.verify_votes_sync(is_cancelled=lambda: True)
+            self.assertEqual(updates, [])
+            mock_eng.assert_not_called()
+
+            # 3. verify_votes keeps mmovote_voting.lock free (never blocks scheduled_vote/start_voting)
+            called = {"count": 0}
+            def fake_sync(is_cancelled=None):
+                called["count"] += 1
+                self.assertFalse(main._external_vote_lock_active())
+                return []
+
+            with patch.object(main, "verify_votes_sync", side_effect=fake_sync):
+                asyncio.run(main.verify_votes())
+            self.assertEqual(called["count"], 1)
+        finally:
+            handlers.voting_in_progress = orig_in_progress
 
 
 if __name__ == "__main__":

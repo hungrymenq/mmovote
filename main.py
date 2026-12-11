@@ -81,6 +81,14 @@ logger = logging.getLogger("mmovote")
 bot_app = None
 scheduler = None
 _proxy_preparation_lock = asyncio.Lock()
+_verify_lock = asyncio.Lock()
+
+
+def _external_vote_lock_active() -> bool:
+    import tempfile
+    from utils.process_lock import vote_lock_owner_is_alive
+    lock_path = os.path.join(tempfile.gettempdir(), 'mmovote_voting.lock')
+    return os.path.exists(lock_path) and vote_lock_owner_is_alive(lock_path)
 
 
 async def pre_vote_proxy_check():
@@ -92,7 +100,7 @@ async def pre_vote_proxy_check():
     if _proxy_preparation_lock.locked():
         return
     async with _proxy_preparation_lock:
-        required = len(get_active_accounts())
+        required = len(get_active_accounts(ignore_backoff=True))
         if not required:
             return
         safe_now = safe_group_count(config.PROXY_READY_MAX_AGE_MINUTES)
@@ -226,7 +234,7 @@ async def _scheduled_vote_impl(is_retry=False):
     # работающих параллельных задач → массовые "Отменено пользователем".
 
 
-def verify_votes_sync() -> list[dict]:
+def verify_votes_sync(is_cancelled=None) -> list[dict]:
     """Сверить ожидающие отправки с историей ЛК MMOTOP через строгий разбор таблицы."""
     from db.models import (
         close_db, get_unconfirmed_votes, confirm_vote, mark_vote_not_found,
@@ -262,7 +270,12 @@ def verify_votes_sync() -> list[dict]:
         } for vote in votes]
         by_vote_id = {item['vote_id']: item for item in updates}
 
+        processed_vote_ids = set()
         for _email_key, v_list in account_votes.items():
+            if is_cancelled and is_cancelled():
+                logger.info('Сверка ЛК остановлена: активен процесс голосования или запрошена отмена')
+                break
+            processed_vote_ids.update(v['id'] for v in v_list)
             first_vote = v_list[0]
             email = first_vote["email"]
             password = first_vote["password"]
@@ -379,23 +392,33 @@ def verify_votes_sync() -> list[dict]:
                     except Exception:
                         pass
 
-        return updates
+        return [u for u in updates if u['vote_id'] in processed_vote_ids]
     finally:
         close_db()
 
 
 async def verify_votes():
-    """Сверить историю и обновить существующие списки без отдельных админских уведомлений."""
+    """Сверить историю, никогда не блокируя и не прерывая активное голосование."""
     from bot import handlers
     from bot.vote_reports import publish_vote_updates
     from db.models import get_now, set_setting
-    if handlers.voting_in_progress or handlers.voting_lock.locked():
+    def _voting_or_prep_active():
+        return (
+            handlers.voting_in_progress
+            or handlers.voting_lock.locked()
+            or _proxy_preparation_lock.locked()
+            or _external_vote_lock_active()
+        )
+
+    if _verify_lock.locked() or _voting_or_prep_active():
         return
-    file_lock = handlers._try_acquire_file_vote_lock()
-    if file_lock is None:
-        return
-    try:
-        updates = await asyncio.to_thread(verify_votes_sync)
+    async with _verify_lock:
+        if _voting_or_prep_active():
+            return
+        updates = await asyncio.to_thread(
+            verify_votes_sync,
+            lambda: _voting_or_prep_active() or handlers.voting_cancel_requested,
+        )
         if updates and bot_app:
             from collections import defaultdict
             by_day = defaultdict(list)
@@ -407,8 +430,6 @@ async def verify_votes():
         # Успех чтения истории отделён от фактического подтверждения голосов.
         if updates and all(item.get('check_ok') for item in updates):
             set_setting('last_successful_verify_job', get_now().isoformat())
-    finally:
-        handlers._release_file_vote_lock(file_lock)
 
 
 

@@ -751,15 +751,37 @@ class VoteEngine:
         self._unregister_owned_processes()
         self._cleanup_extension_dir()
 
-    def _acquire_vote_proxy(self, is_cancelled=None) -> str:
-        """Ищет рабочий прокси для аккаунта (при WAIT_FOR_PROXY_UNTIL_FOUND — до победного)."""
+    def _acquire_vote_proxy(self, is_cancelled=None, wait_timeout=None) -> str:
+        """Ищет рабочий прокси для аккаунта с ограничением времени ожидания."""
         round_num = 1
         max_rounds = config.PROXY_WAIT_MAX_ROUNDS
+        effective_timeout = (
+            wait_timeout if wait_timeout is not None
+            else getattr(config, "PROXY_WAIT_TIMEOUT_SECONDS", 120)
+        )
+        deadline = (
+            time.monotonic() + float(effective_timeout)
+            if effective_timeout is not None and float(effective_timeout) > 0
+            else None
+        )
         while True:
             if is_cancelled and is_cancelled():
                 return ""
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning(
+                    "Истёк таймаут ожидания прокси (%s сек) для %s; передаём ход следующему аккаунту",
+                    int(float(effective_timeout)), self.current_email or "аккаунта",
+                )
+                return ""
 
-            with proxy_budget_scope(ProxyBudget(cancelled=is_cancelled)):
+            budget_seconds = config.PROXY_SEARCH_TIMEOUT
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                budget_seconds = max(1.0, min(float(config.PROXY_SEARCH_TIMEOUT), remaining))
+
+            with proxy_budget_scope(ProxyBudget(seconds=budget_seconds, cancelled=is_cancelled)):
                 found = resolve_and_verify_proxy("", force_check=True, claim_for_vote=True)
             if found:
                 return found
@@ -770,8 +792,23 @@ class VoteEngine:
                 return ""
             if max_rounds > 0 and round_num >= max_rounds:
                 return ""
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.warning(
+                    "Истёк таймаут ожидания прокси (%s сек) для %s; передаём ход следующему аккаунту",
+                    int(float(effective_timeout)), self.current_email or "аккаунта",
+                )
+                return ""
 
             pause_s = config.PROXY_RETRY_PAUSE_SECONDS
+            if deadline is not None:
+                remaining = int(max(0.0, deadline - time.monotonic()))
+                if remaining <= 0:
+                    logger.warning(
+                        "Истёк таймаут ожидания прокси (%s сек) для %s; передаём ход следующему аккаунту",
+                        int(float(effective_timeout)), self.current_email or "аккаунта",
+                    )
+                    return ""
+                pause_s = min(pause_s, remaining)
             logger.warning(
                 "Рабочий прокси для %s не найден (раунд %s); ждём %s сек и продолжаем поиск…",
                 self.current_email or "аккаунта",
@@ -781,13 +818,15 @@ class VoteEngine:
             for _ in range(pause_s):
                 if is_cancelled and is_cancelled():
                     return ""
+                if deadline is not None and time.monotonic() >= deadline:
+                    return ""
                 time.sleep(1)
             round_num += 1
 
     def run_account(self, email: str, password: str, nickname: str,
                     proxy: str = "", take_screenshot: bool = False,
                     force_proxy_check: bool = True, is_cancelled=None,
-                    server_id: str = "") -> dict:
+                    server_id: str = "", proxy_wait_timeout=None) -> dict:
         self._submit_started = False
         self._voting_proxy = ''
         max_attempts = 3 if config.USE_PROXY else 1
@@ -887,7 +926,13 @@ class VoteEngine:
 
                     # 2. Если у аккаунта нет прокси, старый не работает или не прошёл MMOTOP — берём (и при необходимости ждём пополнение) из пула
                     if not resolved_proxy:
-                        resolved_proxy = self._acquire_vote_proxy(is_cancelled=is_cancelled)
+                        if proxy_wait_timeout is not None:
+                            resolved_proxy = self._acquire_vote_proxy(
+                                is_cancelled=is_cancelled,
+                                wait_timeout=proxy_wait_timeout,
+                            )
+                        else:
+                            resolved_proxy = self._acquire_vote_proxy(is_cancelled=is_cancelled)
                         if not resolved_proxy:
                             if is_cancelled and is_cancelled():
                                 result["error"] = "Отменено пользователем"
@@ -1050,10 +1095,16 @@ class VoteEngine:
             set_current_email("")
         return result
 
-    def run_all_active(self, is_cancelled=None) -> list:
+    def run_all_active(
+        self,
+        is_cancelled=None,
+        proxy_wait_timeout=None,
+        max_fail_attempts=None,
+        max_deferred_rounds=3,
+    ) -> list:
         from db.models import get_active_accounts, get_now
-        from services.vote_timing import DAY_END_REASON, window_closed
-        from services.voting import run_vote
+        from services.vote_timing import window_closed
+        from services.voting import VoteCarousel, run_vote
 
         started_day = get_now().date()
         if window_closed(started_day):
@@ -1062,29 +1113,54 @@ class VoteEngine:
         if not accounts:
             return []
 
-        results = []
-        for account in accounts:
+        effective_proxy_timeout = (
+            proxy_wait_timeout
+            if proxy_wait_timeout is not None
+            else int(getattr(config, "PROXY_WAIT_TIMEOUT_SECONDS", 120))
+        )
+        carousel = VoteCarousel(
+            accounts,
+            max_fail_attempts=max_fail_attempts,
+            max_deferred_rounds=max_deferred_rounds,
+        )
+        first_round = True
+        while carousel.has_pending():
             if window_closed(started_day) or (is_cancelled and is_cancelled()):
                 break
+            account = carousel.pop_next()
+            if account is None:
+                break
 
-            delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
-            sleep_elapsed = 0
-            while sleep_elapsed < delay:
-                if is_cancelled and is_cancelled():
-                    break
-                time.sleep(1)
-                sleep_elapsed += 1
+            if not first_round:
+                delay = random.randint(config.VOTE_DELAY_MIN, config.VOTE_DELAY_MAX)
+                sleep_elapsed = 0
+                while sleep_elapsed < delay:
+                    if is_cancelled and is_cancelled():
+                        break
+                    time.sleep(1)
+                    sleep_elapsed += 1
+            first_round = False
 
             if is_cancelled and is_cancelled():
                 break
 
-            result = run_vote(account, is_cancelled)
-            results.append({
-                "email": account["email"],
-                "nickname": account.get("nickname", ""),
-                "success": result["success"],
-                "error": result.get("error", ""),
-            })
+            result = run_vote(account, is_cancelled, proxy_wait_timeout=effective_proxy_timeout)
+            carousel.record_result(account, result, is_cancelled=is_cancelled)
+
+        results = [
+            {
+                "email": acc["email"],
+                "nickname": acc.get("nickname", ""),
+                "success": res.get("success", False),
+                "error": res.get("error", ""),
+                "deferred": bool(res.get("deferred", False)),
+                "quarantined": bool(res.get("quarantined", False)),
+            }
+            for acc, res in zip(
+                [carousel._accounts[aid] for aid in carousel.accounts_order],
+                carousel.ordered_results(),
+            )
+        ]
 
         if results:
             add_log(0, "vote_cycle_complete", f"Voted {sum(1 for r in results if r['success'])}/{len(results)} accounts")
