@@ -2318,6 +2318,59 @@ class AuditFixesTest(IsolatedDBTestCase):
             config.WAIT_FOR_PROXY_UNTIL_FOUND = orig_wait
             config.PROXY_RETRY_PAUSE_SECONDS = orig_pause
 
+    def test_promo_engine_single_driver_pins_thread_and_clicks_refill(self):
+        import asyncio
+        import threading
+        from engine.promo_voter import MultiPromoVoterEngine, PromoVoterEngine, create_engine
+
+        # 1. create_engine(1) uses MultiPromoVoterEngine(1) so prewarm, every submit_promo,
+        #    and close_driver execute on ONE dedicated thread, never on asyncio or random pool threads.
+        seen_threads = []
+        loop_thread = threading.get_ident()
+        eng = create_engine(1)
+        self.assertIsInstance(eng, MultiPromoVoterEngine)
+        try:
+            def rec_prewarm(forms):
+                seen_threads.append(("prewarm", threading.get_ident()))
+
+            def rec_submit(nick, promo, link, tab_index, check_cache=None):
+                seen_threads.append((f"submit:{nick}", threading.get_ident()))
+                return {"success": True, "detected_index": tab_index, "error": ""}
+
+            def rec_close():
+                seen_threads.append(("close", threading.get_ident()))
+
+            eng.engines[0].prewarm_forms = rec_prewarm
+            eng.engines[0].submit_promo = rec_submit
+            eng.engines[0].close_driver = rec_close
+
+            async def run_async_sequence():
+                await asyncio.to_thread(eng.prewarm_forms, [(0, "CODE1", "https://forms.yandex.ru/cloud/abc/?page=1")])
+                await asyncio.to_thread(eng.submit_promo, "Nick1", "CODE1", "https://forms.yandex.ru/cloud/abc/?page=1", 0)
+                await asyncio.to_thread(eng.submit_promo, "Nick2", "CODE1", "https://forms.yandex.ru/cloud/abc/?page=1", 0)
+                await asyncio.to_thread(eng.close_driver)
+
+            asyncio.run(run_async_sequence())
+        finally:
+            eng.close_all()
+
+        tids = [tid for _tag, tid in seen_threads]
+        self.assertEqual(len(set(tids)), 1)
+        self.assertNotEqual(tids[0], loop_thread)
+
+        # 2. _try_click_refill_button finds and clicks "Заполнить ещё" when confirmation screen stays open
+        promo_eng = PromoVoterEngine()
+        refill_btn = MagicMock()
+        refill_btn.is_visible.return_value = True
+        refill_btn.is_enabled.return_value = True
+        refill_loc = MagicMock()
+        refill_loc.count.return_value = 1
+        refill_loc.nth.return_value = refill_btn
+        promo_eng.page = MagicMock()
+        promo_eng.page.locator.return_value = refill_loc
+        self.assertTrue(promo_eng._try_click_refill_button())
+        refill_btn.click.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

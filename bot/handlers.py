@@ -3720,31 +3720,36 @@ async def handle_text_message(client: Client, message: Message):
                 raise ValueError(f"Для формы №{num} еще не задана ссылка администратором.")
             status_msg = await message.reply("⏳ **Проверяю работоспособность промокода (выполняю тестовую отправку)...**")
             from engine.promo_voter import PromoVoterEngine
-            engine = PromoVoterEngine()
-            try:
-                res = await asyncio.to_thread(engine.submit_promo, test_nick, promo, link, num - 1)
-                if res["success"]:
-                    save_promo_value("code", num, promo)
-                    await status_msg.edit_text(
-                        f"✅ **Промокод №{num} успешно проверен и сохранен!**\n\n"
-                        f"Код: `{promo}`\n"
-                        f"Тестовый персонаж: `{test_nick}` (успешно отправлено).",
-                        reply_markup=InlineKeyboardMarkup([[
-                            InlineKeyboardButton("◀ Назад", callback_data="user_promocodes")
-                        ]])
-                    )
-                else:
-                    err = res.get("error", "ошибка при отправке формы")
-                    await status_msg.edit_text(
-                        f"❌ **Промокод не работает или форма недоступна!**\n\n"
-                        f"Ошибка: `{err}`\n"
-                        f"Промокод не был сохранен.",
-                        reply_markup=InlineKeyboardMarkup([[
-                            InlineKeyboardButton("◀ Назад", callback_data="user_add_promo_menu")
-                        ]])
-                    )
-            finally:
-                engine.close_driver()
+            def _test_submit():
+                engine = PromoVoterEngine()
+                try:
+                    return engine.submit_promo(test_nick, promo, link, num - 1)
+                finally:
+                    engine.close_driver()
+                    from db.models import close_db
+                    close_db()
+
+            res = await asyncio.to_thread(_test_submit)
+            if res["success"]:
+                save_promo_value("code", num, promo)
+                await status_msg.edit_text(
+                    f"✅ **Промокод №{num} успешно проверен и сохранен!**\n\n"
+                    f"Код: `{promo}`\n"
+                    f"Тестовый персонаж: `{test_nick}` (успешно отправлено).",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("◀ Назад", callback_data="user_promocodes")
+                    ]])
+                )
+            else:
+                err = res.get("error", "ошибка при отправке формы")
+                await status_msg.edit_text(
+                    f"❌ **Промокод не работает или форма недоступна!**\n\n"
+                    f"Ошибка: `{err}`\n"
+                    f"Промокод не был сохранен.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("◀ Назад", callback_data="user_add_promo_menu")
+                    ]])
+                )
         except Exception as e:
             await message.reply(
                 f"❌ **Ошибка**: {e}",

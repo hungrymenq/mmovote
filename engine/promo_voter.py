@@ -180,6 +180,30 @@ class PromoVoterEngine(VoteEngine):
             [rules, candidates],
         )
 
+    def _try_click_refill_button(self) -> bool:
+        """Если форма открылась на странице результата, нажать «Заполнить ещё»."""
+        if not self.page:
+            return False
+        refill_selectors = (
+            "xpath=//a[contains(., 'Заполнить еще') or contains(., 'Заполнить ещё') or contains(., 'Отправить еще') or contains(., 'Отправить ещё')]",
+            "xpath=//button[contains(., 'Заполнить еще') or contains(., 'Заполнить ещё') or contains(., 'Отправить еще') or contains(., 'Отправить ещё')]",
+            "xpath=//span[contains(., 'Заполнить еще') or contains(., 'Заполнить ещё')]",
+        )
+        for sel in refill_selectors:
+            try:
+                locs = self.page.locator(sel)
+                for idx in range(locs.count()):
+                    btn = locs.nth(idx)
+                    if btn.is_visible() and btn.is_enabled():
+                        btn.scroll_into_view_if_needed()
+                        btn.click()
+                        self.page.wait_for_timeout(400)
+                        logger.info(f'[Браузер {self.driver_id}] Нажата кнопка «Заполнить ещё»')
+                        return True
+            except Exception:
+                continue
+        return False
+
     def submit_promo(self, nick: str, promo: str, link: str, tab_index: int, check_cache=None) -> dict:
         """
         Submits one promo code for one nickname to the Yandex Form link.
@@ -215,10 +239,26 @@ class PromoVoterEngine(VoteEngine):
             try:
                 if "yandex" in (self.page.url or ""):
                     self.page.evaluate("() => { window.localStorage.clear(); window.sessionStorage.clear(); }")
+                if self.context:
+                    self.context.clear_cookies()
             except Exception:
                 pass
 
-            self.page.goto(link, wait_until="domcontentloaded", timeout=30000)
+            reloaded_via_refill = False
+            current_base = (self.page.url or "").split("#", 1)[0].rstrip("/")
+            target_base = (link or "").split("#", 1)[0].rstrip("/")
+            if current_base and current_base == target_base:
+                reloaded_via_refill = self._try_click_refill_button()
+                if reloaded_via_refill and len(self._visible_text_fields()) < 2:
+                    refill_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < refill_deadline and len(self._visible_text_fields()) < 2:
+                        self.page.wait_for_timeout(200)
+                    if len(self._visible_text_fields()) < 2:
+                        reloaded_via_refill = False
+
+            if not reloaded_via_refill:
+                self.page.goto(link, wait_until="domcontentloaded", timeout=30000)
+                self._try_click_refill_button()
             self.current_tab_index = tab_index
             self._random_delay(0.05, 0.1)
 
@@ -457,6 +497,21 @@ class MultiPromoVoterEngine:
         for fut in futures:
             fut.result()
 
+    def prewarm_forms(self, forms: List[tuple]):
+        """Compatibility wrapper so single-browser callers run on the pinned owner thread."""
+        return self.prewarm_all(forms)
+
+    def submit_promo(self, nick: str, promo: str, link: str, tab_index: int, check_cache=None) -> dict:
+        """Submit one promo on the dedicated pinned browser thread."""
+        return self._executors[0].submit(
+            self.engines[0].submit_promo,
+            nick, promo, link, tab_index, check_cache,
+        ).result()
+
+    def close_driver(self):
+        """Compatibility wrapper matching PromoVoterEngine.close_driver."""
+        return self.close_all()
+
     def close_all(self):
         """Close all drivers on their owning threads and shut down executors."""
         def _close(engine):
@@ -465,17 +520,19 @@ class MultiPromoVoterEngine:
             finally:
                 close_db()
 
-        futures = [
-            executor.submit(_close, engine)
-            for executor, engine in zip(self._executors, self.engines)
-        ]
+        futures = []
+        for executor, engine in zip(self._executors, self.engines):
+            try:
+                futures.append(executor.submit(_close, engine))
+            except RuntimeError:
+                pass
         for fut in futures:
             try:
                 fut.result(timeout=15)
             except Exception:
                 pass
         for executor in self._executors:
-            executor.shutdown(wait=False)
+            executor.shutdown(wait=True)
 
     def submit_batch(self, nicks: List[str], promo: str, link: str, tab_index: int, check_cache=None) -> List[dict]:
         """Submit promo for multiple nicks in parallel across dedicated single-thread executors."""
@@ -489,9 +546,7 @@ class MultiPromoVoterEngine:
         return [fut.result() for fut in futures]
 
 
-def create_engine(num_drivers: int = 1) -> PromoVoterEngine | MultiPromoVoterEngine:
-    """Factory function to create single or multi-driver engine."""
+def create_engine(num_drivers: int = 1) -> MultiPromoVoterEngine:
+    """Factory function returning a thread-pinned single or multi-driver engine."""
     num_drivers = min(max(1, num_drivers), config.MAX_CONCURRENT_VOTES)
-    if num_drivers <= 1:
-        return PromoVoterEngine()
     return MultiPromoVoterEngine(num_drivers)
